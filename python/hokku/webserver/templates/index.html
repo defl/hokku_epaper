@@ -1241,10 +1241,32 @@
 <div class="section-card">
 
   <div class="config-row">
+    <label>Refresh schedule:</label>
+    <select id="refresh-schedule-mode" onchange="toggleScheduleModeUI()">
+      <option value="times">Fixed clock times</option>
+      <option value="interval">Fixed interval</option>
+    </select>
+  </div>
+
+  <div class="config-row" id="row-refresh-times">
     <label>Refresh times:</label>
     <div id="refresh-times"></div>
     <input type="text" id="add-time-input" placeholder="HHMM">
     <button class="btn btn-secondary btn-small" onclick="addTime()">Add</button>
+  </div>
+
+  <div class="config-row" id="row-early-wake-grace">
+    <label>Schedule window grace (&plusmn;s):</label>
+    <span class="ctrl-tip" data-tip="Symmetric window (+/- seconds, default 300 s = +/- 5 min) around each scheduled time. Timer wakes outside this window or duplicate wakes in the same window keep the current picture and go back to sleep. Set to 0 to disable.">
+      <input type="number" id="early-wake-grace-seconds" min="0" max="3600" value="300">
+    </span>
+  </div>
+
+  <div class="config-row" id="row-refresh-interval">
+    <label>Refresh interval (min):</label>
+    <span class="ctrl-tip" data-tip="How often (in minutes) screens wake and fetch a new image when using Fixed interval mode (e.g. 60 = hourly, 360 = every 6 hours).">
+      <input type="number" id="refresh-interval-minutes" min="1" max="10080" value="360">
+    </span>
   </div>
 
   <p class="config-section-label">Server behaviour</p>
@@ -2872,6 +2894,16 @@ function addTime() {
   showToast('Invalid time format. Use HHMM (e.g. 0930, 1845)');
 }
 
+function toggleScheduleModeUI() {
+  const iv = document.getElementById('refresh-schedule-mode').value === 'interval';
+  for (const [id, dis] of [['row-refresh-times', iv], ['row-early-wake-grace', iv], ['row-refresh-interval', !iv]]) {
+    const r = document.getElementById(id);
+    r.style.opacity = dis ? '0.45' : '1';
+    r.style.pointerEvents = dis ? 'none' : '';
+    r.querySelectorAll('input, button').forEach(el => { el.disabled = dis; });
+  }
+}
+
 function removeTime(idx) {
   refreshTimes.splice(idx, 1);
   renderRefreshTimes();
@@ -2884,7 +2916,13 @@ async function saveConfig() {
     return;
   }
   const data = {
+    refresh_schedule_mode: document.getElementById('refresh-schedule-mode').value || 'times',
     refresh_image_at_time: refreshTimes,
+    refresh_interval_minutes: Math.max(1, parseInt(document.getElementById('refresh-interval-minutes').value, 10) || 360),
+    early_wake_grace_seconds: (() => {
+      const v = parseInt(document.getElementById('early-wake-grace-seconds').value, 10);
+      return Number.isNaN(v) || v < 0 ? 0 : v;
+    })(),
     poll_interval_seconds: parseInt(document.getElementById('poll-interval').value) || 10,
     debug_fast_refresh: document.getElementById('debug-fast-refresh').checked,
     auto_clear_cache: document.getElementById('auto-clear-cache').checked,
@@ -4342,6 +4380,10 @@ async function loadConfig() {
     const data = await resp.json();
     const cfg = data.config;
 
+    document.getElementById('refresh-schedule-mode').value = cfg.refresh_schedule_mode || 'times';
+    document.getElementById('refresh-interval-minutes').value = cfg.refresh_interval_minutes || 360;
+    document.getElementById('early-wake-grace-seconds').value = cfg.early_wake_grace_seconds ?? 300;
+    toggleScheduleModeUI();
     refreshTimes = cfg.refresh_image_at_time || [];
     renderRefreshTimes();
     document.getElementById('poll-interval').value = cfg.poll_interval_seconds || 10;

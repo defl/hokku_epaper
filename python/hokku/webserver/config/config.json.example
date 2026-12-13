@@ -7,6 +7,7 @@
   "classifier_face_detect_enabled": true,
   "crop_to_fill_threshold": 0.1,
   "debug_fast_refresh": false,
+  "early_wake_grace_seconds": 300,
   "firmware_dir": "/var/lib/hokku/firmware",
   "firmware_github_repo": "defl/hokku_epaper",
   "flash_wifi_pass": "",
@@ -127,7 +128,9 @@
     "1200",
     "1800"
   ],
+  "refresh_interval_minutes": 360,
+  "refresh_schedule_mode": "times",
   "server_threads": 4,
   "upload_dir": "/var/lib/hokku/images",
-  "version": 11
+  "version": 12
 }
