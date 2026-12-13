@@ -1255,17 +1255,17 @@
     <button class="btn btn-secondary btn-small" onclick="addTime()">Add</button>
   </div>
 
+  <div class="config-row" id="row-early-wake-grace">
+    <label>Schedule window grace (&plusmn;s):</label>
+    <span class="ctrl-tip" data-tip="Symmetric window (+/- seconds, default 300 s = +/- 5 min) around each scheduled time. Timer wakes outside this window or duplicate wakes in the same window keep the current picture and go back to sleep. Set to 0 to disable.">
+      <input type="number" id="early-wake-grace-seconds" min="0" max="3600" value="300">
+    </span>
+  </div>
+
   <div class="config-row" id="row-refresh-interval">
     <label>Refresh interval (min):</label>
     <span class="ctrl-tip" data-tip="How often (in minutes) screens wake and fetch a new image when using Fixed interval mode (e.g. 60 = hourly, 360 = every 6 hours).">
       <input type="number" id="refresh-interval-minutes" min="1" max="10080" value="360">
-    </span>
-  </div>
-
-  <div class="config-row" id="row-early-wake-grace">
-    <label>Early-wake grace (s):</label>
-    <span class="ctrl-tip" data-tip="Skips an upcoming scheduled slot if a screen wakes slightly early due to RTC clock drift (default 300 s = 5 min), preventing back-to-back double refreshes. Set to 0 to disable.">
-      <input type="number" id="early-wake-grace-seconds" min="0" max="3600" value="300">
     </span>
   </div>
 

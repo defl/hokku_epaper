@@ -85,7 +85,8 @@ from hokku.webserver.screen_headers import (
     parse_screen_model,
     screen_name_valid,
 )
-from hokku.webserver.time_utils import calculate_sleep_seconds, format_duration_human
+from hokku.webserver.time_utils import active_schedule_slot, calculate_sleep_seconds, format_duration_human
+_served_slots: dict[str, str] = {}
 
 logger = logging.getLogger(__name__)
 
@@ -354,6 +355,21 @@ def create_app(
                 screen_log = raw.decode("utf-8", errors="replace")
 
         cfg = scheduler.get_screen_config(screen_name)
+        grace_s = max(0, int(getattr(config, "early_wake_grace_seconds", 300)))
+        if not config.debug_fast_refresh and getattr(config, "refresh_schedule_mode", "times") == "times" and config.refresh_image_at_time and grace_s > 0:
+            slot_id = active_schedule_slot(config)
+            wake_reason = frame_state.get("wake") if frame_state else None
+            if wake_reason == "timer":
+                if slot_id is None or _served_slots.get(screen_name) == slot_id:
+                    sleep_seconds = calculate_sleep_seconds(config)
+                    reason_msg = "Outside scheduled refresh window" if slot_id is None else "Already refreshed for this schedule window"
+                    scheduler.record_screen_call(screen_name, screen_ip, sleep_seconds, None, battery_mv, frame_state, log=screen_log, firmware_version=fw_version, firmware_build=fw_build, screen_model=screen_model, mac=screen_mac, cal_ppm=cal_ppm)
+                    resp = make_response(reason_msg, 404)
+                    resp.headers["X-Sleep-Seconds"] = str(sleep_seconds)
+                    return _add_screen_headers(resp)
+                _served_slots[screen_name] = slot_id
+            elif slot_id is not None:
+                _served_slots[screen_name] = slot_id
         pick_orientation = cfg.orientation if cfg.filter_by_orientation else Orientation.NEUTRAL
         chosen = scheduler.pick_next(orientation=pick_orientation, labels=frozenset(cfg.labels))
         sleep_seconds = calculate_sleep_seconds(config) if chosen else _busy_retry_seconds(config)
