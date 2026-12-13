@@ -29,7 +29,7 @@ from hokku.webserver.presets import (
 
 logger = logging.getLogger(__name__)
 
-_CURRENT_VERSION = 11
+_CURRENT_VERSION = 12
 
 
 def _migrate_v1_to_v2(d: dict) -> dict:
@@ -148,6 +148,14 @@ def _migrate_v10_to_v11(d: dict) -> dict:
     return d
 
 
+def _migrate_v11_to_v12(d: dict) -> dict:
+    """Add refresh_schedule_mode, refresh_interval_minutes, and early_wake_grace_seconds."""
+    d.setdefault("refresh_schedule_mode", "times")
+    d.setdefault("refresh_interval_minutes", 360)
+    d.setdefault("early_wake_grace_seconds", 300)
+    return d
+
+
 # v(N) → v(N+1) upgrade functions. Populated as the schema evolves.
 _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: _migrate_v1_to_v2,
@@ -160,6 +168,7 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     8: _migrate_v8_to_v9,
     9: _migrate_v9_to_v10,
     10: _migrate_v10_to_v11,
+    11: _migrate_v11_to_v12,
 }
 
 
@@ -190,7 +199,10 @@ class AppConfig:
     """Persisted server settings."""
 
     version: int = _CURRENT_VERSION
+    refresh_schedule_mode: str = "times"
     refresh_image_at_time: tuple[str, ...] = ("0600", "1200", "1800")
+    refresh_interval_minutes: int = 360
+    early_wake_grace_seconds: int = 300
     upload_dir: str = "/var/lib/hokku/images"
     cache_dir: str = "/var/lib/hokku/cache"
     port: int = 8080
