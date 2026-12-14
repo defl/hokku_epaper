@@ -510,6 +510,7 @@
   .screen-config-modal .fw-section { margin-top: 8px; padding-top: 8px; }
   .screen-config-modal .fw-section h4 { margin: 0 0 8px; font-size: 0.95em; font-weight: 600; color: var(--ink); font-family: var(--font-serif); }
   .state-modal { max-width: 560px; }
+  #state-body, #screen-config-body { overflow-y: auto; min-height: 0; padding-right: 4px; overscroll-behavior: contain; }
   .state-modal table { width: 100%; border-collapse: collapse; font-size: 0.85em; font-family: var(--font-mono); margin-top: 4px; }
   .state-modal td { padding: 5px 8px; border-bottom: 1px solid var(--bamboo-soft); }
   .state-modal td:first-child { color: var(--stone); width: 35%; }
@@ -655,12 +656,12 @@
     border: 1px solid var(--bamboo);
     border-radius: 10px;
     padding: 26px;
-    min-width: 320px; max-width: 480px;
+    min-width: 320px; max-width: 480px; max-height: 85vh; display: flex; flex-direction: column;
     box-shadow: var(--shadow-md);
   }
-  .modal h3 { margin-bottom: 12px; font-size: 1.1em; color: var(--sumi); }
+  .modal h3 { flex-shrink: 0; margin-bottom: 12px; font-size: 1.1em; color: var(--sumi); }
   .modal p { margin-bottom: 20px; color: var(--stone); word-break: break-all; }
-  .modal .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .modal .modal-actions { margin-top: 16px; flex-shrink: 0; display: flex; gap: 8px; justify-content: flex-end; }
 
   /* ── Help popover ─────────────────────────────────────────── */
   .help-popover {
