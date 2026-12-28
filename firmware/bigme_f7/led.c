@@ -3,7 +3,7 @@
  *
  * PA12 = RED  LED (active HIGH)
  * PB3  = GREEN LED (active HIGH)
- * PA20 = USB/charge detect input (ACTIVE-LOW: LOW = USB-C present; confirmed on bench)
+ * PA20 = power button (LOW while pressed); also read as USB detect, see below
  *
  * Pin identities derived from disassembly of original firmware boot partition
  * (01_boot_payload.bin, SRAM base 0x00201000). The OEM registers an SDK
@@ -13,8 +13,10 @@
  *   0x00203FD2 leds_suspend — re-init BOTH as INPUT + PULL_DOWN before sleep
  *   0x00203FF0 leds_set(state) — 8-case tbb switch touching only PA12 and PB3
  * PA20 is read in a polled loop at 0x002CD0 with a compare-to-zero branch. (The
- * OEM's own charge status comes off PA6 + PB2 instead, both INPUT + PULL_UP —
- * we keep PA20, which is bench-verified for USB-present on this board.)
+ * OEM's own charge status comes off PA6 + PB2 instead, both INPUT + PULL_UP.)
+ * The two units measured disagree about PA20: one read LOW with USB-C in, on the
+ * other it is HIGH with USB-C in and LOW only while the button is pressed. So a
+ * short LOW is a press and a lasting one still counts as USB.
  *
  * PB3 must be claimed AFTER the flash controller comes up: the stock
  * `xr872_evb_ai` board config maps PB3 to GPIOB_P3_F5_FLASH_HOLD (pull-up,
@@ -32,7 +34,10 @@
  */
 
 #include "led.h"
+#include "kernel/os/os.h"
 #include "driver/chip/hal_gpio.h"
+#include "driver/chip/hal_prcm.h"
+#include "driver/chip/hal_wakeup.h"
 
 #define LED_RED_PORT    GPIO_PORT_A
 #define LED_RED_PIN     GPIO_PIN_12
@@ -42,6 +47,10 @@
 
 #define LED_USB_PORT    GPIO_PORT_A
 #define LED_USB_PIN     GPIO_PIN_20
+
+/* PA20 is wakeup IO 6 on this chip (arch v2), the one the OEM firmware arms. */
+#define BUTTON_WAKE_IO  6U
+#define BUTTON_RELEASE_WAIT_MS  3000
 
 static void led_out(GPIO_Port port, GPIO_Pin pin)
 {
@@ -113,4 +122,32 @@ int led_usb_present(void)
      * usb_present=1 on USB-C. The input pull-up biases the line HIGH (= no USB)
      * when it floats on battery. */
     return HAL_GPIO_ReadPin(LED_USB_PORT, LED_USB_PIN) == GPIO_PIN_LOW;
+}
+
+int button_wait_release(void)
+{
+    for (int ms = 0; HAL_GPIO_ReadPin(LED_USB_PORT, LED_USB_PIN) == GPIO_PIN_LOW; ms += 20) {
+        if (ms >= BUTTON_RELEASE_WAIT_MS)
+            return 0;
+        OS_MSleep(20);
+    }
+    return 1;
+}
+
+void button_arm_wake(void)
+{
+    /* The SDK resets instead of sleeping while an armed wakeup IO is at its active
+     * level. If the line stays low (jammed button, or USB on a unit that reads it
+     * there), sleep on the timer alone, or the frame would reboot until it is flat. */
+    led_in_pullup(LED_USB_PORT, LED_USB_PIN);
+    OS_MSleep(20);
+    if (!button_wait_release())
+        return;
+
+    /* Same sequence as the OEM: input with pull-up, debounced on the 32 kHz
+     * clock, wake on the falling edge. */
+    HAL_PRCM_SetWakeupDebClk0(0);
+    HAL_PRCM_SetWakeupIOxDebSrc(BUTTON_WAKE_IO, 0);
+    HAL_PRCM_SetWakeupIOxDebounce(BUTTON_WAKE_IO, 1);
+    HAL_Wakeup_SetIO(BUTTON_WAKE_IO, WKUPIO_WK_MODE_FALLING_EDGE, GPIO_PULL_UP);
 }

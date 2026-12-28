@@ -69,7 +69,7 @@
 
 #define SCREEN_NAME             "bigme-f7"
 #define SCREEN_MODEL            "bigme_f7"
-#define FIRMWARE_VERSION        "1.2.17"
+#define FIRMWARE_VERSION        "1.2.18"
 
 #define HTTP_TIMEOUT_S          90       /* covers 192KB DL + EPD streaming time */
 
@@ -83,9 +83,8 @@
 #define HOKKU_NO_WIFI_GRACE_S   15
 
 /* How a person asks this screen to retry right now (common/all/messages.h).
- * The button is a hardware power latch the firmware cannot see
- * (docs/screens/bigme_f7/hardware_facts.md), so: a power cycle. */
-#define HOKKU_RETRY_HINT        "Turn the screen off\nand on again to\ntry again now."
+ * A press wakes it from hibernation (button_arm_wake). */
+#define HOKKU_RETRY_HINT        "Press the button to\ntry again now."
 
 #define REFRESH_THREAD_STACK    (8 * 1024)
 #define REFRESH_THREAD_PRIO     OS_THREAD_PRIO_APP
@@ -882,6 +881,7 @@ static void refresh_thread_fn(void *arg)
         int64_t now  = (int64_t)hokku_clock_now();
         int64_t mono = (int64_t)OS_GetTime() * 1000000LL;
 
+        button_wait_release();       /* a press right now must not pass for USB */
         if (hokku_should_sleep()) {
             /* Battery: hibernate until the server's next fetch time, the timer
              * corrected for the learned drift and capped at the wake timer's
@@ -891,6 +891,7 @@ static void refresh_thread_fn(void *arg)
                                                             HOKKU_HIBERNATE_MAX_S);
             hokku_state_save();
             led_park_for_sleep();                   /* nothing driving the LEDs while asleep */
+            button_arm_wake();                      /* a press wakes it early */
             hokku_hibernate(secs);                  /* restarts on wake */
         } else {
             /* USB/awake: wait out the schedule on the running clock (no drift

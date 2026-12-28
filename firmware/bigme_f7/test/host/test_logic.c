@@ -228,6 +228,9 @@ static void reset_all_mocks(void)
 
     _mock_wakeup_event = 0;
     _mock_wakeup_timer_sec = 0;
+    _mock_wakeup_io_en = 0;
+    _mock_wakeup_io_rising = 0;
+    _mock_wakeup_io_pull = 0;
 
     _mock_pm_enter_mode_called = 0;
 
@@ -1025,6 +1028,33 @@ static void test_refresh_learns_drift_and_seed(void)
           "refresh: an uncalibrated F7 adopts the server's seed");
 }
 
+static void test_button_arms_wakeup_io(void)
+{
+    reset_all_mocks();
+    _mock_gpio[GPIO_PORT_A][GPIO_PIN_20] = GPIO_PIN_LOW;    /* jammed */
+    button_arm_wake();
+    CHECK(!button_wait_release(), "button: a line that stays low is not a press");
+    CHECK(_mock_wakeup_io_en == 0, "button: held down -> not armed, the timer alone wakes it");
+
+    _mock_gpio[GPIO_PORT_A][GPIO_PIN_20] = GPIO_PIN_HIGH;
+    CHECK(button_wait_release(), "button: released");
+    button_arm_wake();
+    CHECK(_mock_wakeup_io_en == (1U << 6) && _mock_wakeup_io_rising == 0 &&
+          _mock_wakeup_io_pull == GPIO_PULL_UP,
+          "button: only wakeup IO 6 (PA20) is armed, falling edge, pull-up");
+}
+
+/* A press must not look like the end of the armed sleep: the drift calibration
+ * would learn from a sleep that was cut short. */
+static void test_button_wake_is_not_a_timer_wake(void)
+{
+    reset_all_mocks();
+    _mock_wakeup_event = 1U << 6;
+    hokku_capture_wake();
+    CHECK(!g_timer_wake && strcmp(g_wake, "wake_io") == 0,
+          "button: a press is reported as wake_io, not as a timer wake");
+}
+
 static void test_hibernate_timer_is_drift_corrected(void)
 {
     reset_all_mocks();
@@ -1254,6 +1284,8 @@ int main(void)
     test_refresh_long_image_not_displayed();
     test_refresh_anchors_to_server_clock();
     test_refresh_learns_drift_and_seed();
+    test_button_arms_wakeup_io();
+    test_button_wake_is_not_a_timer_wake();
     test_hibernate_timer_is_drift_corrected();
 
     test_state_round_trip_and_wear_guard();

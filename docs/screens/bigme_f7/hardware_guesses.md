@@ -100,10 +100,9 @@ PB3 is also the SDK-default SWD_SWDCLK pin (PB3 = SWDCLK). The OEM repurposes it
 
 ## Power button
 
-**Resolved 2026-07-28 — moved to [`hardware_facts.md`](hardware_facts.md) ("Power button").**
-Measured with a throwaway GPIO-probe firmware: no free GPIOA pin moves when the button is
-pressed, in either polarity. It is a hardware power latch the SoC cannot see. The hypothesis that lived here
-(latch, press-on/hold-off in hardware) was correct.
+**Resolved 2026-12-28 — moved to [`hardware_facts.md`](hardware_facts.md) ("Power button").**
+The button is on PA20, and a press can wake the SoC. The hypothesis that lived here (a
+latch the SoC cannot see) was wrong; only the long-press power cut is pure hardware.
 
 ## Secure Boot
 
