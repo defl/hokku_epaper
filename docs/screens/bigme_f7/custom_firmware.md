@@ -24,13 +24,17 @@ Related docs: [`hardware_facts.md`](hardware_facts.md) (pins, battery, display),
 | **Messages** | The same on-glass messages as the other models (outage, missing WiFi, OTA), rendered row by row straight into the panel since there is no RAM for a framebuffer. |
 | **OTA** | A/B slot update over HTTP; a new image confirms itself on its first fetch that reaches the server, else rolls back — see [`ota.md`](ota.md). |
 
-## Power button — invisible to firmware
+## Power button
 
-Unlike the ESP32 screens, the F7 cannot offer press-to-refresh, or react to its
-button in any way: the button is a hardware power latch with no line to the SoC.
-Measured, not assumed — see
-[`hardware_facts.md`](hardware_facts.md#power-button), which also covers the
-consequence that a USB replug is not a power cycle while the battery is charged.
+A short press wakes the screen from hibernation and fetches the next picture:
+`button_arm_wake()` arms wakeup IO 6 (PA20) next to the wake timer. While the
+screen is awake a press does nothing. A long-press cuts the power in hardware.
+
+One unit was seen to read PA20 LOW with USB plugged in instead (see
+[`hardware_facts.md`](hardware_facts.md#power-button)). So before deciding whether
+to sleep, the firmware waits up to 3 s for PA20 to go HIGH: a press ends, and only
+a line that stays LOW counts as USB. In that case the button is not armed either,
+because the SDK resets instead of sleeping while an armed input is active.
 
 ## Boot + A/B rollback safety net
 
@@ -73,7 +77,7 @@ was the near-brick the adversarial review caught (see [`ota.md`](ota.md#adversar
 
 `FIRMWARE_VERSION` in `main.c`. Bring-up/test iterations ran `1.0.0` → `1.1.4`;
 `1.2.0` was the first clean release, `1.2.1` the first fully user-driven web-GUI
-OTA; current is `1.2.17` (changes per release in the [CHANGELOG](../../../CHANGELOG.md)).
+OTA; current is `1.2.18` (changes per release in the [CHANGELOG](../../../CHANGELOG.md)).
 The version is reported in `X-Firmware-Version` and the frame-state `fw`.
 
 ## Console commands (UART @115200)

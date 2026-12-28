@@ -12,3 +12,22 @@ static inline uint32_t HAL_Wakeup_GetEvent(void) { return _mock_wakeup_event; }
  * records the seconds argument directly — hokku_hibernate's clamping logic
  * (5..60000) is what's under test, not the underlying timer-tick conversion. */
 static inline void HAL_Wakeup_SetTimer_Sec(uint32_t sec) { _mock_wakeup_timer_sec = sec; }
+
+typedef enum {
+    WKUPIO_WK_MODE_FALLING_EDGE = 0U,
+    WKUPIO_WK_MODE_RISING_EDGE  = 1U,
+} WKUPIO_WK_MODE;
+
+static uint32_t _mock_wakeup_io_en;      /* bit per armed wakeup IO */
+static uint32_t _mock_wakeup_io_rising;  /* bit per IO armed for the rising edge */
+static uint32_t _mock_wakeup_io_pull;    /* pull of the last armed IO */
+
+static inline void HAL_Wakeup_SetIO(uint32_t pn, WKUPIO_WK_MODE mode, uint32_t pull)
+{
+    _mock_wakeup_io_en |= 1U << pn;
+    if (mode == WKUPIO_WK_MODE_RISING_EDGE)
+        _mock_wakeup_io_rising |= 1U << pn;
+    else
+        _mock_wakeup_io_rising &= ~(1U << pn);
+    _mock_wakeup_io_pull = pull;
+}

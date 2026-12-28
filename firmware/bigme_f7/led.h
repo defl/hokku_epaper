@@ -7,7 +7,7 @@
  *   PB3  = GREEN LED output (active HIGH)
  *
  * USB/charge detect pin (polled loop with CMP at 0x002CD0):
- *   PA20 = USB / charge detect input (HIGH = USB present — confirm polarity by test)
+ *   PA20 = power button, LOW while pressed; also read as USB detect (see led.c)
  *
  * Color assignment (red/green swapped in PA12/PB3 at compile time if hardware
  * turns out opposite; set LED_RED_IS_PA12 to 0 to swap):
@@ -33,7 +33,16 @@ void led_set_red(void);
 /* Green = USB connected and battery fully charged. */
 void led_set_green(void);
 
-/* Returns 1 if USB is detected on PA20 (HIGH), 0 otherwise. */
+/* Returns 1 while PA20 is LOW: USB on some units, a button press on others (led.c).
+ * Call button_wait_release() first where a press must not pass for USB. */
 int led_usb_present(void);
+
+/* Wait up to 3 s for PA20 to go HIGH. Returns 1 if it did (nothing pressed, or a
+ * press that ended), 0 if it stays LOW. */
+int button_wait_release(void);
+
+/* Arm the button (PA20 = wakeup IO 6, falling edge) as a second way out of
+ * hibernation, next to the wake timer. Call right before hokku_hibernate(). */
+void button_arm_wake(void);
 
 #endif /* LED_H */

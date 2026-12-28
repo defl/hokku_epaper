@@ -192,7 +192,7 @@ Common error messages and what to do:
 - **Image download failed** — the frame connected to WiFi but got no usable reply from the server address it shows. Check that the server is running, that the address is correct, and that nothing on your network is blocking port 8080. An empty library or a label filter that matches nothing does not show this; the frame keeps its picture.
 - **Firmware update failed** — an over-the-air update could not be downloaded or installed. The frame keeps its current firmware and the server tries again on a later refresh.
 
-After fixing the underlying issue, the frame will try again on its next retry. To retry right away, do what the message says: press the button (Hokku / Huessen), press any button (Seeed E1004), or turn the frame off and on again (Bigme F7, whose button only switches power).
+After fixing the underlying issue, the frame will try again on its next retry. To retry right away, do what the message says: press the button (Hokku / Huessen, Bigme F7) or press any button (Seeed E1004).
 
 ### 2.3 Sleep and power
 

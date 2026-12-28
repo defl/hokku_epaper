@@ -10,8 +10,7 @@
 //   - OTA: before the download, on failure, and before the reboot.
 //
 // The one per-board part is how a person asks for a retry right now
-// (retry_hint): a button on the ESP32 boards, a power cycle on the Bigme F7,
-// whose button is a hardware power latch the firmware cannot see.
+// (retry_hint): which button to press.
 #pragma once
 
 #include <stdbool.h>

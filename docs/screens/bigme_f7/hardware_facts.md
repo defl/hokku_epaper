@@ -276,50 +276,38 @@ one pin at exactly the interesting end:
 pull-up, with the 32 kHz debounce clock** — confirmed 2026-07-27 by disassembling
 the OEM bootloader payload (`HAL_Wakeup_SetIO(6, 0, 1)` preceded by
 `HAL_GPIO_Init` on `WakeIo_To_Gpio(6)` and the matching
-`HAL_PRCM_SetWakeupIOxDeb*` calls). PA20 is the USB/charge-detect line, so this
-is a **charger-insert wake**, not a button.
-
-**No button GPIO exists in the OEM firmware.** Its application image calls
-`HAL_GPIO_ReadPin` / `HAL_GPIO_EnableIRQ` / `HAL_Wakeup_SetIO` only from the
-stock SDK console commands (`cmd_gpio.c`, `cmd_pm.c`), and contains no
-button/press/power-off strings.
+`HAL_PRCM_SetWakeupIOxDeb*` calls). PA20 is the power button (below).
 
 ## Power button
 
-**The power button is a hardware power latch with no line to the SoC. Firmware
-cannot see a press.** Measured on hardware 2026-07-28 with a throwaway probe
-firmware (built for this measurement, deliberately not kept in the tree — there
-is nothing to build on it): all 13 GPIOA pins the firmware does not itself drive
-— PA0-7, PA10-11, PA17-18, PA23 — were configured as pulled inputs and polled at
-50 Hz over the UART console while the button was pressed ~24 times at about
-1 Hz, once with pull-ups and once with pull-downs. **Not one pin changed level in
-either pass.**
+**A press pulls PA20 (wakeup IO 6) LOW, and wakes the SoC from hibernation when
+that IO is armed.** Measured 2026-12-28 on one unit, 16 MB flash:
 
-Consistent with everything else known: the OEM firmware reads no button GPIO
-(above), and a long-press cuts power to the whole board — the CH340 drops with
-it — even when the running firmware contains no button code at all. Press-on /
-hold-off is done entirely in hardware.
+- With USB plugged in and the pull-up on, PA20 is HIGH; three short presses gave
+  exactly three LOW pulses of 0.5-0.6 s (polled over the UART console).
+- With IO 6 armed as the OEM does (falling edge, pull-up, 32 kHz debounce), a
+  short press during hibernation restarted the unit every time (2 of 2), reported
+  as wakeup IO, not as the timer.
+
+A different unit read PA20 LOW with USB-C plugged in (`usb_present=1`, bench,
+2026-07-05). The two results are not reconciled; the firmware handles both, see
+[`custom_firmware.md`](custom_firmware.md#power-button).
+
+A probe on 2026-07-28 polled PA0-7, PA10-11, PA17-18 and PA23 during ~24 presses,
+with pull-ups and with pull-downs, and saw none of them change. It left out PA20,
+which the firmware already used as USB detect.
+
+A long-press cuts power to the whole board in hardware — the CH340 drops with it —
+whatever the firmware does.
 
 Consequences:
 
-- There is no press-to-refresh on this screen, and none can be written. Any
-  "refresh now" gesture has to come from the server side or the console.
 - **A USB unplug/replug is NOT a power cycle when the battery is charged** — it
   only toggles the USB-detect line; the SoC (and its PRCM domain, which holds the
   sticky `CPUA_BOOT_FLAG`) stays powered off the battery. A unit left in the BROM
   by `upgrade`/`flash_slot` therefore re-enters the BROM on every reset until a
   **long-press** actually removes power. Confirmed 2026-07-28: three replugs left
   it in the BROM; one long-press plus a short press booted it.
-
-Caveat on scope: the probe could not see the 11 pins the firmware already drives
-(EPD SPI, LEDs, battery ADC, USB detect) — reconfiguring those mid-run would
-glitch the panel. A button wired to one of those is not excluded by this
-measurement, only by its implausibility.
-
-To re-measure on another unit or board revision: configure those 13 pins as
-inputs with pull-ups, poll them every 20 ms for ~10 s while pressing, repeat with
-pull-downs, and restore each pin afterwards. Roughly 90 lines against
-`HAL_GPIO_Init` / `HAL_GPIO_ReadPin` / `HAL_GPIO_DeInit`.
 
 ## SDK Ecosystem
 
