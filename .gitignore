@@ -54,20 +54,18 @@ firmware/*/test/host/build*/
 firmware/*/test/host/Testing/
 
 # XR872 firmware build artifacts
-firmware/bigme_f7/*.o
-firmware/bigme_f7/*.d
-firmware/bigme_f7/gcc/*.axf
-firmware/bigme_f7/gcc/*.bin
-firmware/bigme_f7/gcc/*.map
-firmware/bigme_f7/gcc/.project.ld
-firmware/bigme_f7/gcc/rom_symbol.ld
-firmware/bigme_f7/image/xr872/app.bin
-firmware/bigme_f7/image/xr872/app_xip.bin
-firmware/bigme_f7/image/xr872/.image.cfg
-firmware/bigme_f7/image/xr872/boot_40M.bin
-firmware/bigme_f7/image/xr872/wlan_*.bin
-firmware/bigme_f7/image/xr872/xr_system.img
-firmware/bigme_f7/image/xr872/xr_system.img.version
+firmware/bigme_*/gcc/*.axf
+firmware/bigme_*/gcc/*.bin
+firmware/bigme_*/gcc/*.map
+firmware/bigme_*/gcc/.project.ld
+firmware/bigme_*/gcc/rom_symbol.ld
+firmware/bigme_*/image/xr872/app.bin
+firmware/bigme_*/image/xr872/app_xip.bin
+firmware/bigme_*/image/xr872/.image.cfg
+firmware/bigme_*/image/xr872/boot_40M.bin
+firmware/bigme_*/image/xr872/wlan_*.bin
+firmware/bigme_*/image/xr872/xr_system.img
+firmware/bigme_*/image/xr872/xr_system.img.version
 
 # Local toolchain / config
 FlashTools_repo/

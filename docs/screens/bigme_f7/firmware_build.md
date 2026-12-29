@@ -8,7 +8,7 @@ SDK: `divadiow/xr872_sdk` cloned alongside at `../xr872_sdk`.
 ### One-time SDK setup
 
 The firmware selects **lwIP 2.1.2** (SDK default is 1.4.1) via
-`__CONFIG_LWIP_VER := 20102` in `gcc/localconfig.mk` — needed for mDNS `.local`
+`__CONFIG_LWIP_VER := 20102` in `firmware/common/xr872/localconfig.mk` — needed for mDNS `.local`
 resolution, which only exists in lwIP >= 2.0. That also requires one SDK config
 change, kept as a tracked patch. Apply it once to your SDK checkout:
 

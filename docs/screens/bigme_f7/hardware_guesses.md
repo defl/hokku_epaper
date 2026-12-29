@@ -46,7 +46,7 @@ From XR872AT SDK documentation unless noted:
 
 ## Custom-firmware XIP crash (root cause TBD)
 
-> **Worked around.** The `platform_init_level0` override in `firmware/bigme_f7/main.c` now
+> **Worked around.** The `platform_init_level0` override in `firmware/common/xr872/hokku_app.c` now
 > sets the bias per slot (`0x13040 + boot_seq * 0x179000`) and the firmware boots from either
 > slot ([`custom_firmware.md`](custom_firmware.md)). Why the stock SDK path leaves it 0 is
 > still unconfirmed; the notes below are the original investigation.
@@ -59,7 +59,7 @@ program it correctly for our valid AWIH header chain. Leading hypothesis: we bui
 `xr872_evb_ai` board config (flash 96 MHz + EVB read mode) rather than Bigme's, giving a wrong XIP
 read mode/clock for the Zbit part; alternatively `image_get_section_addr` fails before the console
 UART is up (its error print would be lost — consistent with the silent-then-crash boot capture).
-Current fix (`firmware/bigme_f7/main.c`, a `platform_init_level0` override that hardcodes the offset
+Current fix (`firmware/common/xr872/hokku_app.c`, a `platform_init_level0` override that hardcodes the offset
 and force-writes `BIAS_ADDR0`) is **unverified** — needs a SPI-clip flash+observe loop to confirm.
 
 ## SWD / JTAG

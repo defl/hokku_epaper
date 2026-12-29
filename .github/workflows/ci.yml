@@ -36,6 +36,21 @@ jobs:
       - name: Run tests
         run: ctest --test-dir firmware/bigme_f7/test/host/build --output-on-failure
 
+  test-firmware-bigme_f13:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure
+        run: cmake -B firmware/bigme_f13/test/host/build firmware/bigme_f13/test/host
+
+      - name: Build
+        run: cmake --build firmware/bigme_f13/test/host/build
+
+      - name: Run tests
+        run: ctest --test-dir firmware/bigme_f13/test/host/build --output-on-failure
+
   test-firmware-seeedstudio_e1004:
     runs-on: ubuntu-latest
 
@@ -51,10 +66,12 @@ jobs:
       - name: Run tests
         run: ctest --test-dir firmware/seeedstudio_e1004/test/host/build --output-on-failure
 
-  # Unit tests for the shared firmware code, which is compiled into ALL three
-  # firmwares: common/all (pure, SoC-agnostic: firmware_url, frame_state,
-  # json_util, logbuf — no mocks) AND common/esp32 (the ESP-IDF-specific
-  # config/state/scheduler/log, tested against the shared mock kit).
+  # Unit tests for the shared firmware code, which is compiled into EVERY
+  # firmware: common/all (pure, SoC-agnostic: firmware_url, frame_state,
+  # json_util, logbuf — no mocks), common/esp32 (the ESP-IDF-specific
+  # config/state/scheduler/log, tested against the shared mock kit) AND
+  # common/xr872 (the shared Bigme app's image_target and rescue, against the
+  # XR872 SDK mocks).
   test-firmware-common:
     runs-on: ubuntu-latest
 
@@ -74,6 +91,13 @@ jobs:
         run: cmake --build firmware/common/esp32/test/build
       - name: Test common/esp32
         run: ctest --test-dir firmware/common/esp32/test/build --output-on-failure
+
+      - name: Configure common/xr872
+        run: cmake -B firmware/common/xr872/test/build firmware/common/xr872/test
+      - name: Build common/xr872
+        run: cmake --build firmware/common/xr872/test/build
+      - name: Test common/xr872
+        run: ctest --test-dir firmware/common/xr872/test/build --output-on-failure
 
   test-webserver:
     runs-on: ubuntu-latest
@@ -236,14 +260,18 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends cppcheck
 
       # unusedFunction is suppressed here (not on huessen_epf1301's lint job):
-      # this is only a handful of C files, no headers from the SDK that calls
-      # into them (command dispatch table, weak-symbol overrides), so cppcheck
-      # can't see those call sites and flags every SDK entry point as dead code.
-      # test/ is excluded (-i): scanning it together with main.c makes cppcheck
-      # cross-contaminate its analysis — it picks up the host-test mocks' fixed
-      # return values (e.g. OS_MutexLock always returning OS_OK) and wrongly
-      # applies that to reasoning about main.c's real, variable-behavior
-      # conditionals ("always false"), which is only true under the mock.
+      # this is only the board, panel and LED drivers; their callers are the
+      # shared XR872 app in firmware/common/xr872 (and SDK weak-symbol
+      # overrides), so cppcheck can't see those call sites and flags every
+      # entry point as dead code. staticFunction (cppcheck >= 2.14) is
+      # suppressed for the same reason: with the callers out of this scan it
+      # would ask for every driver entry point to be made static.
+      # test/ is excluded (-i): scanning it together with the firmware sources
+      # makes cppcheck cross-contaminate its analysis — it picks up the
+      # host-test mocks' fixed return values (e.g. OS_MutexLock always
+      # returning OS_OK) and wrongly applies that to reasoning about the real,
+      # variable-behavior conditionals ("always false"), which is only true
+      # under the mock.
       - name: Run cppcheck
         run: >
           cppcheck
@@ -254,16 +282,46 @@ jobs:
           --suppress=checkersReport
           --suppress=unmatchedSuppression
           --suppress=unusedFunction
+          --suppress=staticFunction
           --inline-suppr
           --error-exitcode=1
           -ifirmware/bigme_f7/test
           firmware/bigme_f7/
 
-  # Lint the shared firmware code (both common/all and common/esp32). Like the
-  # bigme job, unusedFunction is suppressed — the shared functions are called
+  # Same flags and reasoning as lint-firmware-bigme_f7: the F13 is a thin
+  # XR872 target (board, panel and LED drivers) over the shared app in
+  # firmware/common/xr872, which lint-firmware-common scans.
+  lint-firmware-bigme_f13:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install cppcheck
+        run: sudo apt-get install -y --no-install-recommends cppcheck
+
+      - name: Run cppcheck
+        run: >
+          cppcheck
+          --enable=all
+          --std=c11
+          --suppress=missingIncludeSystem
+          --suppress=missingInclude
+          --suppress=checkersReport
+          --suppress=unmatchedSuppression
+          --suppress=unusedFunction
+          --suppress=staticFunction
+          --inline-suppr
+          --error-exitcode=1
+          -ifirmware/bigme_f13/test
+          firmware/bigme_f13/
+
+  # Lint the shared firmware code (common/all, common/esp32 and the shared
+  # XR872 app in common/xr872). Like the bigme jobs, unusedFunction is
+  # suppressed — the shared functions are called
   # from the per-screen firmwares, which cppcheck doesn't see in this scan, so
-  # every shared entry point would otherwise look dead. The common/all/test
-  # tree is excluded (host tests, not firmware sources).
+  # every shared entry point would otherwise look dead. The test trees are
+  # excluded (host tests and SDK mocks, not firmware sources).
   lint-firmware-common:
     runs-on: ubuntu-latest
 
@@ -287,6 +345,7 @@ jobs:
           --error-exitcode=1
           -ifirmware/common/all/test
           -ifirmware/common/esp32/test
+          -ifirmware/common/xr872/test
           firmware/common/
 
   build-firmware-huessen_epf1301:
@@ -371,8 +430,43 @@ jobs:
           name: hokku-bigme_f7-firmware
           path: firmware/release/hokku-bigme_f7-*.img
 
+  # Same XR872 SDK, SDK patches and toolchain image as the F7 (both live in
+  # firmware/bigme_f7/); only the build target directory differs.
+  build-firmware-bigme_f13:
+    needs: [test-firmware-bigme_f13, lint-firmware-bigme_f13,
+            test-firmware-common, lint-firmware-common]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Checkout XR872 SDK
+        uses: actions/checkout@v5
+        with:
+          repository: divadiow/xr872_sdk
+          ref: 73ca68a513316fd0dee6a5f5c68870b3c52049d1
+          path: xr872_sdk
+
+      - name: Apply SDK patches
+        working-directory: xr872_sdk
+        run: git apply "${{ github.workspace }}"/firmware/bigme_f7/sdk_patches/*.patch
+
+      - name: Build toolchain image
+        run: docker build -t hokku-bigme_f13-builder firmware/bigme_f7
+
+      # Compile both modes but don't distribute an unproven board image.
+      - name: Build F13 serial trial and production firmware
+        run: |
+          for trial in 1 0; do
+            docker run --rm -e HOKKU_TRIAL="$trial" \
+              -v "${{ github.workspace }}:/hokku_epaper" \
+              -v "${{ github.workspace }}/xr872_sdk:/xr872_sdk" \
+              -w /hokku_epaper/firmware/bigme_f13 \
+              hokku-bigme_f13-builder bash ci-build.sh
+          done
+
   build-webserver-deb:
-    needs: [test-webserver, lint-webserver, build-firmware-huessen_epf1301, build-firmware-seeedstudio_e1004, build-firmware-bigme_f7]
+    needs: [test-webserver, lint-webserver, build-firmware-huessen_epf1301, build-firmware-seeedstudio_e1004, build-firmware-bigme_f7, build-firmware-bigme_f13]
     runs-on: ubuntu-latest
 
     steps:
@@ -384,9 +478,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential debhelper dh-python python3-setuptools pybuild-plugin-pyproject
 
-      # The "Flash a screen" feature ships both merged firmwares inside the
+      # The "Flash a screen" feature ships every screen firmware inside the
       # .deb. debian/install picks up firmware/release/hokku-* wildcarded, so
-      # place both build jobs' artifacts there before building.
+      # place every build job's artifact there before building.
       - name: Download ESP32 firmware artifact
         uses: actions/download-artifact@v7
         with:
@@ -479,8 +573,21 @@ jobs:
             fi
           done
 
+          # Every screen's firmware must ship for "Flash a screen". A missing
+          # artifact download builds green and only surfaces when someone tries
+          # to flash that model.
+          for fw in \
+            'hokku-huessen_epf1301-[^/]*\.bin' \
+            'hokku-seeedstudio_e1004-[^/]*\.bin' \
+            'hokku-bigme_f7-[^/]*\.img'; do
+            if ! grep -Eq "usr/share/hokku-server/firmware/${fw}\$" <<<"$contents"; then
+              echo "::error::.deb carries no firmware matching '$fw' — check the artifact downloads above." >&2
+              fail=1
+            fi
+          done
+
           [ "$fail" -eq 0 ] || exit 1
-          echo "OK: no pip-only deps in Depends; hokku module + runtime data files present."
+          echo "OK: no pip-only deps in Depends; hokku module, runtime data files and every screen firmware present."
 
       - name: Collect artifacts
         run: |

@@ -6,7 +6,7 @@ the try-boot rollback ([`custom_firmware.md`](custom_firmware.md#boot--ab-rollba
 as the safety net. Both the firmware client and the server are model-aware, so the
 F7 and the huessen ESP32 share the same OTA plumbing.
 
-## Device side (`firmware/bigme_f7/main.c`)
+## Device side (`firmware/common/xr872/hokku_app.c`)
 
 The frame-state advertises `"ota":1`. On a `200` poll response carrying
 `X-Firmware-Update: <version>`, `do_refresh()` ignores the image body and runs:
@@ -27,7 +27,7 @@ does not reach the server is retried in the same boot (3 fetches, 5 s apart);
 after the last one the screen rolls back to the image it ran before. The
 decision always completes in the new image's first boot, before any sleep.
 
-How that maps onto this SoC's A/B boot (details in `main.c`, "A/B try-boot
+How that maps onto this SoC's A/B boot (details in `hokku_app.c`, "A/B try-boot
 rollback"):
 
 - The OTA cfg (`image_cfg_t {seq, state}` at `0x180000`) names the slot the
@@ -70,7 +70,7 @@ one-time fresh-unit bootstrap is documented in [`bootstrap.md`](bootstrap.md).
 - `python/hokku/screens/bigme_f7/firmware.py` serves the bundled
   `hokku-bigme_f7-<version>.img` verbatim (from `firmware/release/` in a dev tree,
   else `/usr/share/hokku-server/firmware/`). The version is parsed from the
-  filename, which `ci-build.sh` takes from `main.c`'s `FIRMWARE_VERSION`.
+  filename, which `ci-build.sh` takes from `hokku_version.h`'s `FIRMWARE_VERSION`.
 - `python/hokku/screens/firmware_registry.py` maps `model_id` → firmware provider
   (`bundled_firmware_version` / `release_app_image`). Every OTA-capable model
   registers there.

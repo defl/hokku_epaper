@@ -2,6 +2,15 @@
 
 ## 4.0.0 beta 5
 
+### Experimental
+
+- [Bigme F13](docs/screens/bigme_f13/README.md): 13.3" rendering, board firmware
+  1.2.2 and local USB tools for one verified stock layout.
+  Read the boot recovery limits first. No F13 flashing from the web UI.
+- Bigme F7 1.2.18 rejects trial and wrong-model OTA images, adds `status` to
+  the serial console and no longer logs Wi-Fi names. The two Bigme models
+  share a USB ID; select the correct model before connecting.
+
 ### Changed
 
 - **Every model behaves the same.** The firmwares now share their behaviour, not

@@ -1,0 +1,64 @@
+# Bigme F13 — documented and observed hardware
+
+These observations describe **one factory F13 on 2.2.8**, not a claim that all
+revisions are interchangeable. See [open questions](hardware_guesses.md) for
+what has not been measured.
+
+## Published specifications
+
+- [Bigme](https://store.bigme.vip/products/bigme-f13-13-3-smart-epaper-digital-picture-frame-spectra-6-color-display): 13.3-inch Spectra 6, 1200 × 1600, 2.4 GHz Wi-Fi, USB-C.
+- [FCC internal photographs](https://fccid.io/2A8EM-F13/Internal-Photos/Internal-Photos-9671614), pp. 2–3: the photographed board is marked XRZ-F13-E179-V1.2 with an XR872AT. The battery label shows 3.85 V nominal, 4.4 V limit. The [manual](https://fccid.io/2A8EM-F13/User-Manual/User-Manual-9671623) describes double-press off and an eight-second forced restart.
+
+## USB and storage
+
+- CH340 `1a86:7523`, 115200 8N1. The F7 uses the same bridge. The stock
+  application answered the `AC 5A` identity request (command `23` hex,
+  payload `SN`), and reported battery millivolts in response to `25` hex,
+  payload `VL`. Neither request needs Bigme cloud access. Never publish the
+  raw reply: it contains per-device information.
+- With the frame awake, a blank line followed by `upgrade` and LF entered the
+  boot ROM. A `55` hex sync returned `OK`. GetFlashId returned a 12-byte
+  acknowledgement **then** `0b 40 17 00`. The flash is 8 MiB. Two complete
+  independent reads matched byte for byte and by SHA-256.
+- Two long USB reads ended early. After one, the stock application answered
+  again without a manual restart. A long press also disconnected the CH340.
+  Neither a long press nor a USB replug followed by a short press has
+  demonstrated app-independent ROM entry on this unit.
+- With the same frame on Linux at 115200, 4,702,208 bytes across 76 reads
+  (including repeated ranges) matched the original backups. The ROM still
+  answered after 415 seconds. With a fresh stock boot, neither replug nor a
+  button-only off/on attempt on Linux produced a verified ROM handshake.
+  The stock app answered after both.
+- The removable 16 GB FAT32 card is separate from the boot flash. The frame
+  started with a copy of the card. Neither the host flasher nor the Hokku
+  application needs to modify the card.
+
+## Factory flash map
+
+Offsets are bytes; ends are exclusive. The board has uncompressed A/B images.
+The factory boot header is AWIH version 4. Its payload matches `boot_40M.bin`
+from the [pinned XR872 SDK](https://github.com/divadiow/xr872_sdk/tree/73ca68a513316fd0dee6a5f5c68870b3c52049d1) byte for byte.
+
+| Range | Observed contents |
+|---|---|
+| `000000–008000` | Loader region, including its header. Never a target. |
+| `008000–17f000` | Factory slot 0. SRAM app at `008000`, XIP at `028000`, PSRAM at `0e1000`, then WLAN sections. |
+| `180000–181000` | FDCM boot journal, slot 0 VERIFIED. |
+| `181000–300000` | Erased. Slot 1 starts at `181000`; this is not a second bootloader. |
+| `300000–301000` | Factory sysinfo with a 240-byte record, not the SDK's 236-byte record. |
+| `301000–500000` | Vendor records and picture storage. The first packed picture starts at `303000`; a second bank begins at `401000`. |
+| `500000–504000` | Erased on this unit. Reserved by Hokku for its own config, two state sectors and sysinfo respectively. |
+
+The [SDK loader](https://github.com/divadiow/xr872_sdk/blob/73ca68a513316fd0dee6a5f5c68870b3c52049d1/project/bootloader/main.c#L511-L577)
+selects a valid VERIFIED record. It tries slot 0 first for an invalid record
+and tries the other image on *load* failure. It does not wait for a healthy-app
+signal after the jump. There is no native one-shot trial in that code.
+
+## Panel data
+
+One factory frame contains 960,000 packed bytes using ink nibbles
+`0/1/2/3/5/6`. The stock transfer code sends two 480,000-byte payloads.
+[Bigme Studio's format notes](https://github.com/devmcage/bigmef13/blob/44a516806c87810e109e1ddeaa61209d7e92e9a3/FRAME_PROTOCOL.md#L53-L56)
+describe 300-byte left row blocks followed by 300-byte right row blocks,
+high nibble first. The renderer tests pin that layout independently of the
+shared Huessen packer. A correct byte count is not proof of glass orientation.

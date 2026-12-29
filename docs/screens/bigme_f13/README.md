@@ -1,0 +1,141 @@
+# Bigme F13 — experimental, not ready to install
+
+**Do not flash either image on a stock frame.** There is no demonstrated
+app-independent recovery route on the test unit. A valid image that hangs
+before early recovery can leave the frame unable to start either application.
+A second slot and a good backup are not sufficient to get back in.
+
+This port tracks [#78](https://github.com/defl/hokku_epaper/issues/78).
+It targets the 13.3-inch XR872 frame, not the F7, F7 Pro or a Huessen.
+See [measured facts](hardware_facts.md) and [the remaining bench checks](hardware_guesses.md).
+The web UI asks which Bigme model is attached; scanning does not send an
+identity query. A requested F7 flash checks for a stock reply and refuses an
+F13. CI compiles this target but does not ship it in the appliance.
+
+## Safe first steps
+
+1. Back up the removable card with the power off. Use a working copy and
+   store the original safely. The card is **not** the boot-flash backup.
+2. Use a data cable, a charged battery and a computer that will not sleep.
+   Disconnect other CH340 devices and close serial monitors. In an activated
+   Python environment with `pip install -e 'python[test]'`, run from repo root:
+
+   ```sh
+   python -m serial.tools.list_ports -v
+   python tools/f13_setup.py --help
+   ```
+
+3. Identify the port by unplugging and replugging this frame. With stock
+   firmware awake, use a **new** private folder outside the checkout:
+
+   ```sh
+   python tools/f13_setup.py backup --port "$PORT" --backup "$BACKUP"
+   python tools/f13_setup.py inspect --backup "$BACKUP"
+   ```
+
+   Stock entry requests download mode; the image on the panel may not change.
+   The backup is two complete reads of the 8 MiB NOR. Keep both protected.
+   Raw flash, console output and photos can contain private data. Do not post
+   them. If a session ends early, a partial read is not a backup. Reconfirm
+   the device and its mode before doing anything else.
+4. Return to stock and verify a fresh identity reply. A stale picture is not
+   proof. Stop here until recovery independent of **both** applications is
+   proven. Never substitute F7 tools or a full-chip erase.
+
+## Building for the bench
+
+Use Docker and a fresh, sibling SDK checkout on a supported x86-64 Linux
+builder. The SDK and its object files are shared across builds. Do not run
+builds in parallel in one checkout.
+
+```sh
+git clone https://github.com/divadiow/xr872_sdk ../xr872_sdk
+git -C ../xr872_sdk checkout 73ca68a513316fd0dee6a5f5c68870b3c52049d1
+git -C ../xr872_sdk apply "$PWD"/firmware/bigme_f7/sdk_patches/*.patch
+docker build -t hokku-bigme_f13-builder firmware/bigme_f7
+HOKKU_TRIAL=1 bash firmware/bigme_f13/build.sh
+bash firmware/bigme_f13/build.sh
+```
+
+The serial trial goes under `firmware/release/trial/`, not in the OTA library.
+It exposes only `status` and `upgrade`. Its five-second UART hatch precedes
+flash initialisation. It requests ROM on reset, starts a watchdog and checks
+that it was selected as VERIFIED slot 1. It must read back VERIFIED slot 0
+before clearing the reset request and mapping XIP. A guard failure requests
+ROM rather than continuing to the application. Neither the reset flag's
+persistence on timeout nor watchdog fallback has been proven on this board.
+The linked-code check walks the main task through early init, not the reset
+vector, C runtime, IRQs, data pointers or ROM callbacks.
+
+The production build is `firmware/release/hokku-bigme_f13-<version>.img`.
+Keep both out of deployed servers during bring-up. Record the exact image
+hash, not just the filename: builds include a timestamp. The factory loader
+in the `.img` is part of the container format and is **not** written.
+
+Host tests (no board, SDK or serial port required):
+
+```sh
+for dir in common/all/test common/xr872/test bigme_f7/test/host bigme_f13/test/host; do
+    cmake -S "firmware/$dir" -B "firmware/$dir/build" &&
+    cmake --build "firmware/$dir/build" &&
+    ctest --test-dir "firmware/$dir/build" --output-on-failure || exit 1
+done
+pytest python/tests/test_{bigme_f13_display,bigme_f13_firmware,f13_bootstrap,xr872_identity,xr872_transport}.py
+pytest tools/tests/test_send_frame.py
+```
+
+## Why the boot selector matters
+
+The SDK loader is not an A/B boot manager with a one-shot flag. On this
+layout selecting an unverified slot 1 starts slot 0. Selecting VERIFIED slot 1
+can start slot 1 **on every reset**. The trial's first job is to put stock
+back in charge before proceeding. No application code, watchdog or UART hatch
+can guarantee recovery from a fault before that code runs.
+
+Treat data transfer, activation, rescue and cleanup as separate operations.
+An interrupted write has an **unknown** outcome even when the host received
+no acknowledgement. Re-establish the transport read-only and inspect the
+actual flash. Never erase a slot just because a previous command returned an
+error. Verify the factory app running before reclaiming any trial sectors.
+The stock-return procedure does not cover OTA replacing slot 0.
+
+### Host operations and recovery
+
+Use `python tools/f13_setup.py <operation> --backup "$BACKUP"` from this
+checkout. Only `inspect` is offline. All other operations need `--port "$PORT"`.
+Without `--write`, the tool may enter download mode, read flash and save local
+evidence, but will not erase or program the device. Use a dedicated, private
+backup directory per unit. Keep the host journal and staged image with the
+original pair; don't reuse them with another frame.
+
+| Operation | Scope and stop conditions |
+|---|---|
+| `inspect` | Verify the two copies and the factory layout. Supply `--image` with `--sha256` to check an exact build offline and see the staging range. |
+| `status` | Compare identifiers, read the live selector, slot 1 header and private store. Does not establish the integrity of the whole running image. |
+| `stage` | Slot 1 only. Journal the sectors before programming, read each back, leave the SRAM header block until last. A time-budget stop is **not** a completed stage. Check status in a new session before resuming the identical image. |
+| `activate` | Separate decision and session. Recheck all of stock slot 0, the loader, the candidate and the selector. Only then replace the 4 KiB selector at `0x180000`. Production requires an additional gate; do not enable it for initial bring-up. |
+| `rescue-selector` | With an intact matching factory loader and slot 0, restore only the selector from the backup if it is blank, torn or points to slot 1. No effect if already pointing to stock. |
+| `restore` | **After observing a stock boot**, remove only journalled candidate sectors. A production activation can also require clearing the separate 16 KiB Hokku store. Never restores a replaced slot 0. |
+
+The default `--entry stock` requires the OEM identity before requesting
+`upgrade`. `--entry brom` expects an existing ROM session. Neither counts as
+independent recovery. To evaluate `status --entry catch`, **start from a fresh
+awake stock boot each time**. The tool must see the stock reply, lose the
+port, regain it, and verify ROM communication and the backed-up board data.
+An already-running ROM on battery can survive a USB replug. Never count that
+as a catch. Repeat on two separate starts before considering staging. An
+external recovery declaration is an operator attestation, not a test; it
+requires a working independent route demonstrated on this exact unit.
+
+`--entry rescue` listens for the early Hokku acknowledgement across port
+re-enumeration and then verifies the ROM handshake. `--entry hokku` checks a
+running Hokku console's model before requesting `upgrade`. Neither is
+independent of Hokku. Keep the same OS port name during a catch. If the port
+changes, the connection drops, or the evidence conflicts, **stop**, reconnect
+read-only and determine the actual selector before deciding what to do.
+
+## Related work
+
+- [F7 bring-up](../bigme_f7/reverse_engineering_overview.md) and the shared XR872 transport.
+- [Dmitry Novikov's F7 Pro port](https://github.com/tenRabbits/hokku_epaper/tree/ec2701e74259b9c736f1c78ce8d0492a2d442983) and [#83](https://github.com/defl/hokku_epaper/issues/83): early UART rescue, linked boot-path checking and an example of why USB entry varies by model.
+- [Bigme Studio](https://github.com/devmcage/bigmef13) for the stock F13 data format. The Hokku application uses the shared server protocol, not Bigme's cloud or transfer service.
