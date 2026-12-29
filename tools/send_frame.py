@@ -287,11 +287,17 @@ def send_frame(
     s.write(b"frame\r\n")
     s.flush()
 
-    # Wait for READY <total> <chunk>; the device prints it before taking the UART.
+    # Production F13 asks for the expected CRC before accepting binary data.
+    crc_sent = False
     deadline = time.monotonic() + 10.0
     total = chunk = None
     while time.monotonic() < deadline:
         line = _read_line(s, timeout_s=max(0.1, deadline - time.monotonic()))
+        if line == "FRAME CRC32 REQUIRED" and not crc_sent:
+            s.write(f"frame {expect_crc:08X}\n".encode("ascii"))
+            s.flush()
+            crc_sent = True
+            continue
         if line.startswith(READY):
             parts = line.split()
             if len(parts) >= 3:

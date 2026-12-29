@@ -64,9 +64,11 @@ extern "C" {
 /* Services */
 #define PRJCONF_CONSOLE_EN              1
 #define PRJCONF_PM_EN                   1   /* enable PM framework (hibernation between refreshes) */
-#if HOKKU_TRIAL_NETWORK
-/* This trial does HTTP directly from a console command, not a refresh task. */
+#if HOKKU_TRIAL_NETWORK || (HOKKU_BIGME_F13 && !HOKKU_TRIAL)
+/* The F13 console runs provisioning and network operations synchronously. */
 #define PRJCONF_CONSOLE_STACK_SIZE      (12 * 1024)
+#endif
+#if HOKKU_TRIAL_NETWORK
 #define PRJCONF_NET_EN                  1
 #if HOKKU_GUARDED
 #define PRJCONF_NET_PM_EN               1

@@ -11,4 +11,6 @@ static inline uint32_t HAL_Wakeup_GetEvent(void) { return _mock_wakeup_event; }
 /* Real macro is HAL_Wakeup_SetTimer((sec) * HAL_GetLFClock()); the mock just
  * records the seconds argument directly — hokku_hibernate's clamping logic
  * (5..60000) is what's under test, not the underlying timer-tick conversion. */
-static inline void HAL_Wakeup_SetTimer_Sec(uint32_t sec) { _mock_wakeup_timer_sec = sec; }
+static int _mock_wakeup_timer_result;
+static inline int HAL_Wakeup_SetTimer_Sec(uint32_t sec)
+{ _mock_wakeup_timer_sec = sec; return _mock_wakeup_timer_result; }

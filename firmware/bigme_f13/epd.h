@@ -6,7 +6,8 @@
 #define EPD_IMAGE_BYTES (EPD_WIDTH * EPD_HEIGHT / 2U)
 
 void epd_init(void);
-/* begin and refresh return 1 on success. Every exit parks the panel. */
+/* A successful begin leaves the first controller selected for streaming.
+ * Failed begin, abort, sleep and refresh always park the panel. */
 int epd_begin_frame(void);
 void epd_send_data(uint8_t data);
 void epd_abort_frame(void);

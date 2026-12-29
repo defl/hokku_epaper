@@ -9,6 +9,7 @@ typedef int             BOOL;
 typedef void            VOID;
 
 #define HTTP_CLIENT_SUCCESS 0
+#define HTTP_CLIENT_EOS 1000
 
 typedef enum { VerbGet = 0, VerbHead, VerbPost, VerbNotSupported } HTTP_VERB;
 

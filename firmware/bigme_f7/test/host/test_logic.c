@@ -1164,6 +1164,7 @@ static void test_ota_success_marks_new_slot_pending(void)
     reset_all_mocks();
     mock_image_layout(&g_test_iop);
     mock_image_write(&g_test_iop, 1, f7_img, sizeof(f7_img));
+    _mock_fdcm_open_fail = 0;
     _mock_image_ota_param = &g_test_iop;
     _mock_image_running_seq = 0;                  /* writes slot 1 */
     hokku_do_ota("1.0");
@@ -1171,6 +1172,13 @@ static void test_ota_success_marks_new_slot_pending(void)
           "ota: the new slot is marked unconfirmed before the reboot");
     CHECK(strcmp(_mock_epd_text, HOKKU_MSG_OTA_DONE) == 0 && _mock_epd_text_calls == 2,
           "ota: the shared start/complete messages are drawn");
+
+    reset_all_mocks();
+    _mock_image_ota_param = &g_test_iop;
+    hokku_do_ota("1.0");
+    CHECK(!_mock_ota_verify_image_called && !_mock_ota_reboot_called &&
+          !hokku_state_get()->ota_pending && strstr(_mock_epd_text, "(state)"),
+          "ota: missing state store must not select an untracked image");
 
     reset_all_mocks();
     _mock_image_ota_param = &g_test_iop;
@@ -1188,6 +1196,7 @@ static int ota_with_image(image_seq_t running, const void *img, uint32_t len)
     reset_all_mocks();
     mock_image_layout(&g_test_iop);
     mock_image_write(&g_test_iop, (image_seq_t)((running + 1) % IMAGE_SEQ_NUM), img, len);
+    _mock_fdcm_open_fail = 0;
     _mock_image_ota_param = &g_test_iop;
     _mock_image_running_seq = running;
     hokku_do_ota("1.0");

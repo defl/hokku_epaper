@@ -4,6 +4,9 @@ hokku-server (4.0.1~dev.101-1) unstable; urgency=medium
     backup-first setup. Distinguish the two Bigme boards before flashing.
   * Exclude trial and guarded images from packages. Treat guarded activation
     as persistent, with separate confirmation and private store checks.
+  * Support migration to F13 production, local A/B enrollment and selective
+    OEM reconstruction. Show only applicable dashboard controls. Do not
+    distribute an F13 image before hardware acceptance.
 
  -- Thinkscape <270528+Thinkscape@users.noreply.github.com>  Tue, 29 Dec 2026 18:22:00 +1100
 

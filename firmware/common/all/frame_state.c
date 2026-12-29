@@ -86,13 +86,14 @@ void frame_state_build(char *buf, size_t buflen, const frame_state_t *fs)
         "\"last_sleep\":\"%s\",\"rssi\":%d,\"heap_kb\":%u,"
         "\"spurious\":%u,\"cfg_ver\":%u,\"clk_now\":%s,"
         "\"next_ep\":%s,\"sleep_err_s\":%s%s,\"wifi_cached\":%s,"
-        "\"ota\":1}",
+        "\"ota\":%d%s}",
         fs->fw, fs->boot, fs->wake, fs->regime,
         uptime_buf, batfield, fs->usb,
         fs->last_sleep, fs->rssi, fs->heap_kb,
         fs->spurious, fs->cfg_ver, clk_buf,
         next_ep_buf, sleep_err_buf, calfield,
-        fs->wifi_cached ? "true" : "false");
+        fs->wifi_cached ? "true" : "false", !fs->ota_blocked,
+        fs->ota_trial ? ",\"ota_trial\":1" : "");
 }
 
 void frame_state_set_schedule(frame_state_t *fs, const hokku_sched_t *s)

@@ -8,53 +8,12 @@
 #include "lwip/dhcp.h"
 #include "lwip/netifapi.h"
 #include "net/wlan/wlan.h"
-#include "frame_proto.h"
+#include "join_record.h"
 #if HOKKU_GUARDED
-#include <stddef.h>
 #include "board.h"
 #include "image/flash.h"
 #include "trial_fetch.h"
 #endif
-
-/* Two byte counts, two zero-padded fields, then an unaligned LE CRC32. */
-enum {
-    JOIN_SSID = 2,
-    JOIN_PSK = JOIN_SSID + 32,
-    JOIN_CRC = JOIN_PSK + 64,
-    JOIN_BYTES = JOIN_CRC + 4
-};
-
-static int join_field_valid(const uint8_t *field, unsigned len, unsigned width)
-{
-    for (unsigned i = 0; i < width; ++i) {
-        if ((field[i] != 0) != (i < len))
-            return 0;
-    }
-    return 1;
-}
-
-static int join_fields_valid(const uint8_t *packet)
-{
-    return packet[0] >= 1 && packet[0] <= 32 && packet[1] >= 8 && packet[1] <= 63 &&
-           join_field_valid(packet + JOIN_SSID, packet[0], 32) &&
-           join_field_valid(packet + JOIN_PSK, packet[1], 64);
-}
-
-static int join_packet_valid(const uint8_t *packet)
-{
-    const uint8_t *crc = packet + JOIN_CRC;
-    uint32_t expected = (uint32_t)crc[0] | (uint32_t)crc[1] << 8 |
-                        (uint32_t)crc[2] << 16 | (uint32_t)crc[3] << 24;
-    return join_fields_valid(packet) && frame_proto_crc32(0, packet, JOIN_CRC) == expected;
-}
-
-static void join_wipe(void *data, size_t size)
-{
-    /* An ordinary memset of a dead stack object could be optimized away. */
-    volatile uint8_t *p = data;
-    while (size--)
-        *p++ = 0;
-}
 
 static int join_configure(uint8_t *packet)
 {
@@ -86,33 +45,13 @@ static void join_reply(const char *line)
     console_write((uint8_t *)line, (int32_t)strlen(line));
 }
 
-typedef struct guarded_record guarded_record_t;
-
 #if HOKKU_GUARDED
 /* A fixed address even on a torn write: the SDK ROM's fdcm_read derives
  * its offset from a bitmap that can be empty or corrupt after power loss.
  * Only explicit provisioning erases this sector, never a scheduled boot. */
-#if HOKKU_CFG_ADDR != 0x500000U
+#if HOKKU_CFG_ADDR != GUARD_ADDR
 #error "Guarded join requires the F13 private config sector"
 #endif
-enum { GUARD_SECTOR = 4096, GUARD_VERSION = 1, GUARD_URL = 64 };
-#define GUARD_MAGIC 0x4A333146U  /* F13J, little endian */
-
-/* Replace the wire checksum with one covering the whole record. This
- * detects corruption, not tampering; the credentials are not encrypted. */
-struct guarded_record {
-    uint32_t magic;
-    uint8_t version;
-    uint8_t url_len;
-    char url[GUARD_URL];
-    uint8_t fields[JOIN_CRC];
-    uint32_t crc;
-};
-
-static uint32_t guarded_crc(const guarded_record_t *record)
-{
-    return frame_proto_crc32(0, (const uint8_t *)record, offsetof(guarded_record_t, crc));
-}
 
 static int guarded_read(guarded_record_t *record)
 {
@@ -142,10 +81,7 @@ int hokku_guarded_load(char url[64])
     if (!url)
         return -1;
     url[0] = '\0';
-    if (g_wlan_netif && guarded_read(&record) && record.magic == GUARD_MAGIC &&
-        record.version == GUARD_VERSION && record.crc == guarded_crc(&record) &&
-        join_fields_valid(record.fields) && record.url_len < sizeof(record.url) &&
-        join_field_valid((const uint8_t *)record.url, record.url_len, sizeof(record.url)) &&
+    if (g_wlan_netif && guarded_read(&record) && guarded_record_valid(&record) &&
         hokku_trial_url_valid(record.url) && join_configure(record.fields) == 0) {
         memcpy(url, record.url, record.url_len + 1);
         result = 0;

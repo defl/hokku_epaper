@@ -32,6 +32,9 @@ static int    _mock_httpc_info_result;
 static UINT32 _mock_httpc_status;
 static UINT32 _mock_httpc_body_len;
 static UINT32 _mock_httpc_body_read;
+static int _mock_httpc_end = 1000; /* HTTP_CLIENT_EOS */
+static int _mock_httpc_byte;
+static int _mock_httpc_awih;
 
 static inline int HTTPC_open(HTTPParameters *p) { (void)p; return _mock_httpc_open_result; }
 static inline int HTTPC_request(HTTPParameters *p, HTTP_CLIENT_GET_HEADER cb) { (void)p; (void)cb; return _mock_httpc_request_result; }
@@ -39,15 +42,19 @@ static inline int HTTPC_get_request_info(HTTPParameters *p, void *hc)
 {
     (void)p;
     ((HTTP_CLIENT *)hc)->HTTPStatusCode = _mock_httpc_status;
+    ((HTTP_CLIENT *)hc)->TotalResponseBodyLength = _mock_httpc_body_len;
     return _mock_httpc_info_result;
 }
 static inline int HTTPC_write(HTTPParameters *p, VOID *buf, UINT32 n) { (void)p; (void)buf; (void)n; return 1; }
 static inline int HTTPC_read(HTTPParameters *p, VOID *buf, UINT32 n, UINT32 *got)
 {
-    (void)p; (void)buf;
+    (void)p;
     UINT32 left = _mock_httpc_body_len - _mock_httpc_body_read;
     *got = n < left ? n : left;
+    memset(buf, _mock_httpc_byte, *got);
+    if (_mock_httpc_awih && !_mock_httpc_body_read && *got >= 4)
+        memcpy(buf, "AWIH", 4);
     _mock_httpc_body_read += *got;
-    return (_mock_httpc_body_read < _mock_httpc_body_len) ? HTTP_CLIENT_SUCCESS : 1;
+    return (_mock_httpc_body_read < _mock_httpc_body_len) ? HTTP_CLIENT_SUCCESS : _mock_httpc_end;
 }
 static inline int HTTPC_close(HTTPParameters *p) { (void)p; return 0; }

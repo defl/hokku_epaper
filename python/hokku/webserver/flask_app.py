@@ -8,6 +8,7 @@ each request so they automatically pick up a hot-reloaded config.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
@@ -65,7 +66,7 @@ from hokku.webserver.image_renderer import (
     open_image_for_render,
 )
 from hokku.webserver.labels import LabelError, parse_labels
-from hokku.webserver.mdns import _get_local_ip
+from hokku.webserver.mdns import _get_local_ip, is_lan_address
 from hokku.webserver.orientation import Orientation
 from hokku.webserver.presets import PRESET_IMAGE_CONFIGS, PRESET_META
 from hokku.webserver.resource_budget import (
@@ -75,6 +76,7 @@ from hokku.webserver.resource_budget import (
 )
 from hokku.webserver.resource_limits import detect_memory_limit_bytes
 from hokku.webserver.screen_headers import (
+    advertises_ota,
     parse_battery_header,
     parse_cal_ppm,
     parse_config_state,
@@ -321,34 +323,58 @@ def create_app(
         # The server owns the name of a screen it knows (by MAC); from here on
         # the request is handled under that name, and it is sent back so the
         # device adopts it.
-        screen_name = scheduler.identify(screen_name, screen_mac)
+        try:
+            screen_name = scheduler.identify(screen_name, screen_mac, screen_model, frame_state)
+        except ValueError as exc:
+            resp = make_response(str(exc), 409)
+            resp.headers["X-Sleep-Seconds"] = str(_busy_retry_seconds(config))
+            return resp
 
-        def _add_screen_headers(resp):
+        model_fw_version = _firmware_store().effective_version(screen_model)
+
+        def _add_screen_headers(resp, served_name: str | None = None):
             """Attach the MAC-pinned drift seed to every response (the device
             decides whether to adopt it, based on the sample count), and the
             server's name for the screen, which the device saves if it differs
             from its own. A legacy name outside the rename rule (set over USB)
             is left out: the device already has it and would refuse it."""
+            sid = scheduler.record_screen_call(
+                screen_name,
+                screen_ip,
+                sleep_seconds,
+                served_name,
+                battery_mv,
+                frame_state,
+                log=screen_log,
+                firmware_version=fw_version,
+                firmware_build=fw_build,
+                screen_model=screen_model,
+                mac=screen_mac,
+                cal_ppm=cal_ppm,
+                ota_version=model_fw_version,
+            )
+            resp.headers["X-Sleep-Seconds"] = str(sleep_seconds)
+            resp.headers["X-Server-Time-Epoch"] = str(int(_time.time()))
             mean_ppm, samples = scheduler.cal_seed_for(screen_name, screen_mac)
             resp.headers["X-Sleep-Cal-PPM"] = str(mean_ppm)
             resp.headers["X-Sleep-Cal-N"] = str(samples)
             if screen_name_valid(screen_name):
                 resp.headers["X-Screen-Name"] = screen_name
+            # All polls carry receipts, but only an image response can start
+            # a download. Check both this request and the current scheduler state.
+            if (
+                served_name is not None
+                and model_fw_version
+                and advertises_ota(frame_state, screen_model)
+                and scheduler.ota_signal_for(
+                    sid, screen_model, screen_mac, model_fw_version, OTA_MAX_ATTEMPTS
+                )
+            ):
+                resp.headers["X-Firmware-Update"] = model_fw_version
+                logger.info(
+                    "Signalling OTA to %s [%s] (-> %s)", screen_name, screen_model, model_fw_version
+                )
             return resp
-
-        # A device that reports its model's bundled version has finished any
-        # update — drop a stale OTA-migration error and, if an UPGRADE was
-        # pending, clear it (the retry succeeded). Re-flash requests are one-shot
-        # and clear themselves when signalled, so leave those alone.
-        model_fw_version = _firmware_store().effective_version(screen_model)
-        if fw_version and fw_version == model_fw_version:
-            scheduler.clear_ota_error(screen_name)
-            if scheduler.is_ota_pending(screen_name) and not scheduler.is_ota_reflash(screen_name):
-                scheduler.clear_ota_pending(screen_name)
-        # OTA capability is advertised in the frame-state JSON ("ota":1). Only
-        # OTA-capable firmware understands X-Firmware-Update + config migration,
-        # so we never signal an update to a pre-OTA screen (would be a no-op).
-        ota_capable = bool(frame_state and frame_state.get("ota"))
 
         # POST body carries the firmware log (plain text); GET has no body.
         screen_log: str | None = None
@@ -376,106 +402,22 @@ def create_app(
                 sleep_seconds = calculate_sleep_seconds(config)
             else:
                 msg, status, label = "No images in upload directory", 404, "No images"
-            scheduler.record_screen_call(
-                screen_name,
-                screen_ip,
-                sleep_seconds,
-                None,
-                battery_mv,
-                frame_state,
-                log=screen_log,
-                firmware_version=fw_version,
-                firmware_build=fw_build,
-                screen_model=screen_model,
-                mac=screen_mac,
-                cal_ppm=cal_ppm,
-            )
-            resp = make_response(msg, status)
-            resp.headers["X-Sleep-Seconds"] = str(sleep_seconds)
             logger.debug("%s: %s told to retry in %ss", label, screen_name, sleep_seconds)
-            return _add_screen_headers(resp)
+            return _add_screen_headers(make_response(msg, status))
 
         binary = manager.panel_bytes_for_model_orientation(chosen, screen_model, cfg.orientation)
         if binary is None:
             # Cache missing (not yet rendered for this orientation) — tell screen to retry.
             sleep_seconds = _busy_retry_seconds(config)
-            scheduler.record_screen_call(
-                screen_name,
-                screen_ip,
-                sleep_seconds,
-                None,
-                battery_mv,
-                frame_state,
-                log=screen_log,
-                firmware_version=fw_version,
-                firmware_build=fw_build,
-                screen_model=screen_model,
-                mac=screen_mac,
-                cal_ppm=cal_ppm,
-            )
             resp = make_response("Cached binary missing, try again shortly", 503)
-            resp.headers["X-Sleep-Seconds"] = str(sleep_seconds)
             return _add_screen_headers(resp)
 
         scheduler.mark_served(chosen)
-        scheduler.record_screen_call(
-            screen_name,
-            screen_ip,
-            sleep_seconds,
-            chosen,
-            battery_mv,
-            frame_state,
-            log=screen_log,
-            firmware_version=fw_version,
-            firmware_build=fw_build,
-            screen_model=screen_model,
-            mac=screen_mac,
-            cal_ppm=cal_ppm,
-        )
         logger.debug("Serving: %s to %s (sleep_seconds=%s)", chosen, screen_name, sleep_seconds)
-
         response = make_response(binary)
         response.headers["Content-Type"] = "application/octet-stream"
-        response.headers["X-Sleep-Seconds"] = str(sleep_seconds)
-        response.headers["X-Server-Time-Epoch"] = str(int(_time.time()))
         response.headers["Content-Disposition"] = "attachment; filename=hokku.bin"
-        _add_screen_headers(response)
-
-        # Manual OTA: if the user toggled "update on next refresh" and the screen
-        # is OTA-capable with firmware to ship, tell it to update (it ignores this
-        # image body and fetches the firmware). A same-version RE-FLASH is one-shot
-        # (success can't be confirmed by version). An UPGRADE is re-signalled every
-        # poll until the device reports the target version, so a dropped download
-        # self-heals — capped at OTA_MAX_ATTEMPTS to bound a genuinely-bad image.
-        if ota_capable and model_fw_version and scheduler.is_ota_pending(screen_name):
-            if scheduler.is_ota_reflash(screen_name):
-                if scheduler.take_ota_pending(screen_name):
-                    response.headers["X-Firmware-Update"] = model_fw_version
-                    logger.info(
-                        "Signalling OTA re-flash to %s [%s] (-> %s)",
-                        screen_name,
-                        screen_model,
-                        model_fw_version,
-                    )
-            elif fw_version != model_fw_version:
-                attempts = scheduler.note_ota_signal(screen_name)
-                if attempts > OTA_MAX_ATTEMPTS:
-                    scheduler.clear_ota_pending(screen_name)
-                    scheduler.record_ota_error(
-                        screen_name,
-                        f"OTA to {model_fw_version} did not take after {OTA_MAX_ATTEMPTS} attempts",
-                    )
-                else:
-                    response.headers["X-Firmware-Update"] = model_fw_version
-                    logger.info(
-                        "Signalling OTA to %s [%s] (-> %s) attempt %d/%d",
-                        screen_name,
-                        screen_model,
-                        model_fw_version,
-                        attempts,
-                        OTA_MAX_ATTEMPTS,
-                    )
-        return response
+        return _add_screen_headers(response, chosen)
 
     @app.route("/hokku/firmware.bin", methods=["GET"])
     def serve_firmware_image():
@@ -490,7 +432,11 @@ def create_app(
 
         Back-compat: existing huessen devices fetch this with no model param, so
         an absent model defaults to the huessen reference model."""
-        model_arg = request.args.get("model") or request.headers.get("X-Screen-Model")
+        requested = request.args.get("model")
+        reported = request.headers.get("X-Screen-Model")
+        if requested and reported and requested != reported:
+            abort(400, "Conflicting screen models")
+        model_arg = requested or reported
         model = parse_screen_model(model_arg) if model_arg else "huessen_epf1301"
         app_image = _firmware_store().effective_app_image(model)
         if not app_image:
@@ -516,8 +462,8 @@ def create_app(
         model = parse_screen_model(model_arg) if model_arg else "huessen_epf1301"
         screen = esp32_screen(model)
         if screen is None:
-            # Only ESP32-S3 boards use the NVS firmware-config round-trip (the F7
-            # keeps config device-local). An unknown/non-NVS model is a bug.
+            # Only ESP32-S3 boards use the NVS firmware-config round-trip.
+            # XR872 frames keep config device-local, even with OTA enabled.
             logger.error("firmware-config requested for model %r with no NVS config path", model)
             abort(404)
 
@@ -884,7 +830,7 @@ def create_app(
         new_name = body.get("name")
         if isinstance(new_name, str):
             new_name = new_name.strip()
-        entry = state.scheduler.screens().get(name)
+        entry = state.scheduler.get_screen(name)
         if entry is None:
             return jsonify({"error": f"unknown screen {name!r}"}), 404
         if not screen_name_valid(new_name):
@@ -894,12 +840,8 @@ def create_app(
                     "without leading or trailing spaces"
                 }
             ), 400
-        if not entry.mac:
-            # Without a MAC the name is the only way to recognise the screen:
-            # renamed here, its next check-in would look like a new screen.
-            return jsonify(
-                {"error": "this screen's firmware doesn't report a MAC; update it first"}
-            ), 409
+        if not entry.renamable:
+            return jsonify({"error": "the latest check-in did not report a screen MAC"}), 409
         try:
             state.scheduler.rename_screen(name, new_name)
         except ValueError as e:
@@ -933,6 +875,9 @@ def create_app(
             val = body.get("server_url_override")
             if not isinstance(val, str):
                 return jsonify({"error": "server_url_override must be a string"}), 400
+            entry = state.scheduler.get_screen(name)
+            if not entry or not entry.ota_capable or esp32_screen(entry.screen_model) is None:
+                return jsonify({"error": "this screen cannot migrate its URL over OTA"}), 409
             updates["server_url_override"] = val.strip()
 
         if "labels" in body:
@@ -955,7 +900,17 @@ def create_app(
         OTA-capable). An upgrade retries until the device reports the new version;
         a same-version re-flash is one-shot. Available regardless of version so the
         user can also re-flash the current firmware."""
-        model = state.scheduler.get_screen_model(name)
+        body = request.get_json(silent=True) or {}
+        enabled = body.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return jsonify({"error": "enabled must be a boolean"}), 400
+        if not enabled:
+            state.scheduler.clear_ota_pending(name)
+            return jsonify({"ok": True, "ota_pending": False})
+        entry = state.scheduler.get_screen(name)
+        if entry and entry.request_count and not entry.ota_capable:
+            return jsonify({"error": "this screen is not advertising OTA support"}), 409
+        model = entry.screen_model if entry else None
         # Block only when there is nothing to serve for this screen: its own
         # model has no firmware, and (for a screen that hasn't reported a model
         # yet) the server has no firmware at all. Uses the *effective* version
@@ -965,17 +920,21 @@ def create_app(
         model_version = store.effective_version(model)
         has_firmware = model_version if model else any(store.effective_versions().values())
         if not has_firmware:
-            return jsonify({"error": "no bundled firmware available for this screen"}), 409
-        body = request.get_json(silent=True) or {}
-        enabled = body.get("enabled", True)
-        if not isinstance(enabled, bool):
-            return jsonify({"error": "enabled must be a boolean"}), 400
+            return jsonify({"error": "no firmware available for this screen"}), 409
         # Re-flash vs upgrade: if the device already runs the target version, the
         # update can't be confirmed by a version change, so it's a one-shot.
         current = state.scheduler.get_screen_firmware_version(name)
         reflash = bool(model_version and current and current == model_version)
-        state.scheduler.set_ota_pending(name, enabled, reflash=reflash)
-        return jsonify({"ok": True, "ota_pending": enabled})
+        try:
+            state.scheduler.set_ota_pending(
+                name,
+                True,
+                reflash=reflash,
+                f13_target=model_version if model == "bigme_f13" else None,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify({"ok": True, "ota_pending": True})
 
     # ── API: firmware library (bundled + downloaded + pins) ────────
 
@@ -1199,6 +1158,7 @@ def create_app(
                 scfg.orientation if scfg.filter_by_orientation else Orientation.NEUTRAL
             )
             screen_peek_orientations.add(peek_orientation)
+            nvs_override = t.ota_capable and esp32_screen(t.screen_model) is not None
             screens_payload[sname] = {
                 "mac": t.mac,
                 "cal_ppm": t.cal_ppm,
@@ -1225,7 +1185,8 @@ def create_app(
                 "state": t.frame_state,
                 "orientation": scfg.orientation,
                 "filter_by_orientation": scfg.filter_by_orientation,
-                "server_url_override": scfg.server_url_override,
+                "nvs_override_capable": nvs_override,
+                "server_url_override": scfg.server_url_override if nvs_override else None,
                 "labels": list(scfg.labels),
                 # True when the label filter leaves this screen nothing to show,
                 # so the dashboard can say why the picture is not changing.
@@ -1240,8 +1201,9 @@ def create_app(
                 "firmware_version": t.firmware_version,
                 "firmware_build": t.firmware_build,
                 "ota_pending": scheduler.is_ota_pending(sname),
-                "ota_capable": bool(t.frame_state and t.frame_state.get("ota")),
-                "renamable": t.mac is not None,
+                "ota_awaiting_confirmation": scheduler.is_awaiting_ota_confirmation(sname),
+                "ota_capable": t.ota_capable,
+                "renamable": t.renamable,
                 "ota_error": t.ota_error,
                 "ota_error_at": (
                     datetime.fromtimestamp(t.ota_error_at).isoformat(timespec="seconds")
@@ -1536,7 +1498,9 @@ def create_app(
         }
         if not release_files:
             logger.error("Flash scan requested but no ESP32 firmware available")
-            return jsonify({"error": "no firmware available on this server"}), 503
+            return jsonify(
+                {"error": "USB scan needs ESP32 firmware. F13 setup needs no scan."}
+            ), 503
         if not state.flash_jobs.begin_scan():
             logger.warning("Flash scan rejected: the serial port is busy")
             return jsonify({"error": "a flash is in progress", "busy": True}), 409
@@ -1574,6 +1538,26 @@ def create_app(
             d["is_usb"] = d.get("vid") is not None
         return jsonify({"devices": devices, "busy": False})
 
+    @app.get("/hokku/api/flash/f13/image")
+    def api_flash_f13_image():
+        """Download only: the local F13 installer owns identity, backup and every write."""
+        model = "bigme_f13"
+        if request.args.get("confirm_model") != model:
+            return jsonify({"error": "confirm the frame label is Bigme F13"}), 400
+        image = _firmware_store().effective_file(model)
+        if image is None:
+            return jsonify({"error": "no production F13 image in the firmware library"}), 404
+        # Validate exactly the bytes we send, not a cached listing or the filename.
+        data = firmware_registry.app_image_from_file(model, image)
+        if not data:
+            return jsonify({"error": "not a valid production F13 image"}), 409
+        resp = make_response(data)
+        resp.headers["Content-Type"] = "application/octet-stream"
+        resp.headers["Content-Disposition"] = f"attachment; filename={secure_filename(image.name)}"
+        resp.headers["X-Image-SHA256"] = hashlib.sha256(data).hexdigest()
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.route("/hokku/api/flash/server_url")
     def api_flash_server_url():
         """The image-server URL a freshly-flashed screen should poll: this Pi.
@@ -1583,12 +1567,14 @@ def create_app(
         """
         port = state.config.port
         hostname = state.config.mdns_hostname
-        if hostname:
+        if hostname and state._zc is not None:
             url = f"http://{hostname}.local:{port}/hokku/screen/"
             return jsonify(
                 {"address": f"{hostname}.local", "via": "mdns", "port": port, "url": url}
             )
         ip = _get_local_ip()
+        if not is_lan_address(ip):
+            return jsonify({"address": None, "via": None, "port": port, "url": None})
         return jsonify(
             {"address": ip, "via": "ip", "port": port, "url": f"http://{ip}:{port}/hokku/screen/"}
         )
@@ -1625,6 +1611,8 @@ def create_app(
         a USB VID:PID, so the operator's choice, not the scan, picks the flash
         layout); it defaults to huessen for older UIs that omit it."""
         body = request.get_json(silent=True) or {}
+        if body.get("confirm_model") == "bigme_f13":
+            return jsonify({"error": "use tools/f13_setup.py locally for Bigme F13"}), 400
         screen_model = (body.get("screen_model") or "huessen_epf1301").strip()
         screen = esp32_screen(screen_model)
         if screen is None:
@@ -1716,7 +1704,7 @@ def create_app(
         ``python tools/f13_setup.py`` on the host it is attached to."""
         body = request.get_json(silent=True) or {}
         confirm_model = body.get("confirm_model")
-        if confirm_model == "bigme_f13":
+        if confirm_model == "bigme_f13" or body.get("screen_model") == "bigme_f13":
             return jsonify(
                 {
                     "error": "a Bigme F13 cannot be flashed from the web UI; see "

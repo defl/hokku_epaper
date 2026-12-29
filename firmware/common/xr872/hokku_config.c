@@ -9,6 +9,9 @@
 #include "image/fdcm.h"
 #include "screen_ident.h"
 #include "board.h"         /* the screen's HOKKU_CFG_ADDR and HOKKU_SCREEN_NAME */
+#if HOKKU_BIGME_F13
+#include "provision.h"
+#endif
 
 /*
  * Flash location for the config blob: HOKKU_CFG_ADDR from the screen's
@@ -63,14 +66,24 @@ static int hokku_config_is_legacy_static(const hokku_config_t *c)
 
 void hokku_config_load(void)
 {
-    g_cfg_fdcm = fdcm_open(HOKKU_CFG_FLASH, HOKKU_CFG_ADDR, HOKKU_CFG_SIZE);
+    if (g_cfg_fdcm == NULL)
+        g_cfg_fdcm = fdcm_open(HOKKU_CFG_FLASH, HOKKU_CFG_ADDR, HOKKU_CFG_SIZE);
     if (g_cfg_fdcm == NULL) {
         printf("hokku: cfg fdcm_open failed — using defaults\n");
         hokku_config_defaults();
         return;
     }
     if (fdcm_read(g_cfg_fdcm, &g_cfg, sizeof(g_cfg)) != sizeof(g_cfg) ||
-        g_cfg.magic != HOKKU_CFG_MAGIC || g_cfg.version != HOKKU_CFG_VERSION) {
+        g_cfg.magic != HOKKU_CFG_MAGIC || g_cfg.version != HOKKU_CFG_VERSION ||
+        !memchr(g_cfg.server_url, 0, sizeof(g_cfg.server_url)) ||
+        !memchr(g_cfg.screen_name, 0, sizeof(g_cfg.screen_name)) ||
+        !memchr(g_cfg.ip, 0, sizeof(g_cfg.ip)) || !memchr(g_cfg.gw, 0, sizeof(g_cfg.gw)) ||
+        !memchr(g_cfg.nm, 0, sizeof(g_cfg.nm)) ||
+        g_cfg.power_mode > HOKKU_PWR_AWAKE || g_cfg.use_dhcp > 1
+#if HOKKU_BIGME_F13
+        || !f13_url_valid(g_cfg.server_url) || !hokku_screen_name_valid(g_cfg.screen_name)
+#endif
+    ) {
         printf("hokku: no valid saved config — using defaults\n");
         hokku_config_defaults();
     } else {

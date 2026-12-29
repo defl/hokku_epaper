@@ -173,7 +173,7 @@ gh run list --commit <new-SHA> --workflow CI --json databaseId,status,conclusion
 
 Report job-level progress at each poll (e.g. "test-firmware: success, build-firmware: in_progress, test-webserver: success, build-webserver-deb: queued").
 
-Wait until **all four jobs** (test-firmware, test-webserver, build-firmware, build-webserver-deb) show `conclusion == "success"`.
+Require a successful **push** CI run for this exact commit, including all firmware and package jobs.
 
 If any job fails → **stop**. Report which job failed and include the run URL:
 ```
@@ -191,32 +191,29 @@ gh run view <run-id> --json jobs --jq '.jobs[] | {name, status, conclusion}'
 
 ## Step 9 — Download CI artifacts
 
-Download **all** firmware artifacts and the webserver `.deb` from the successful
-CI run. Every screen model's firmware must be attached to the release so the
-server's "download firmware from GitHub" feature works for all of them (not just
-huessen):
+Download the accepted firmware set and server `.deb` from that run into a fresh directory.
+The exact F13 version must have separate hardware acceptance in `tools/release_firmware.py`.
+Never change that gate during release, substitute a local image or announce an excluded version.
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:TEMP\hokku-release"
-gh run download <run-id> --name hokku-huessen_epf1301-firmware --dir "$env:TEMP\hokku-release"
-gh run download <run-id> --name hokku-seeedstudio_e1004-firmware --dir "$env:TEMP\hokku-release"
-gh run download <run-id> --name hokku-bigme_f7-firmware --dir "$env:TEMP\hokku-release"
-gh run download <run-id> --name hokku-server-deb --dir "$env:TEMP\hokku-release"
+$dir = Join-Path $env:TEMP ("hokku-release-" + [guid]::NewGuid())
+$models = @(python tools/release_firmware.py models)
+if ($LASTEXITCODE -ne 0) { throw "Cannot determine release models" }
+foreach ($model in $models) {
+  gh run download <run-id> --name "hokku-$model-firmware" --dir "$dir\firmware"
+  if ($LASTEXITCODE -ne 0) { throw "Missing firmware for $model" }
+}
+python tools/release_firmware.py verify "$dir\firmware"
+if ($LASTEXITCODE -ne 0) { throw "Invalid firmware set" }
+gh run download <run-id> --name hokku-server-deb --dir $dir
+if ($LASTEXITCODE -ne 0) { throw "Missing server package" }
+$deb = @(Get-ChildItem $dir -File -Filter 'hokku-server_*.deb')
+if ($deb.Count -ne 1 -or !$deb[0].Length) { throw "Expected one server package" }
+$assets = @(Get-ChildItem "$dir\firmware" -File) + $deb
+$assets | Select-Object Name, Length
 ```
 
-List the downloaded files and their sizes. Verify that all of these are present:
-- `hokku-huessen_epf1301-<version>.bin`
-- `hokku-seeedstudio_e1004-<version>.bin`
-- `hokku-bigme_f7-<version>.img`
-- one `.deb` file (webserver)
-
-If any firmware artifact is missing, report and stop — a release with an
-incomplete set of firmware assets breaks the in-app firmware download for the
-missing model(s).
-
-The firmware filenames embed each screen's `VERSION` string (e.g.,
-`hokku-huessen_epf1301-1.2.0.bin`, `hokku-bigme_f7-1.2.2.img`). Note whether any
-is a new firmware version compared to the previous release.
+Show the exact files and sizes and compare each firmware version to the previous release.
 
 ---
 
@@ -241,7 +238,7 @@ Read the CHANGELOG.md sections that span this same range (may cover multiple int
 - Omit internal refactors, test changes, and build-system tweaks unless user-visible
 - Include a **Versions** section listing:
   - App: `<git-tag>` (e.g., `v3.0.2`)
-  - Firmware: `<firmware/huessen_epf1301/VERSION>` (e.g., `1.2.0`) — add "(unchanged)" if firmware version matches the previous release
+  - Firmware: each accepted model and version from Step 9 — add "(unchanged)" if it matches the previous release
 
 Present the draft release notes to the user for review and editing. Apply any edits.
 
@@ -254,13 +251,10 @@ Set-Content -Path "$env:TEMP\hokku-release-notes.md" -Value @'
 '@
 ```
 
-Then create the release, attaching **every** firmware artifact plus the `.deb`:
+Then create the release with only the verified assets from Step 9:
 ```powershell
-gh release create <git-tag> `
-  "$env:TEMP\hokku-release\<huessen-firmware>.bin" `
-  "$env:TEMP\hokku-release\<seeed-firmware>.bin" `
-  "$env:TEMP\hokku-release\<bigme_f7-firmware>.img" `
-  "$env:TEMP\hokku-release\<webserver-filename>.deb" `
+$paths = $assets.FullName
+gh release create <git-tag> @paths `
   --title "Hokku e-paper server <git-tag>" `
   --notes-file "$env:TEMP\hokku-release-notes.md"
 ```
@@ -276,5 +270,5 @@ After the release is created, verify it:
 gh release view <git-tag>
 ```
 
-Confirm the release title, tag, and that all four assets (three firmware images
-+ the `.deb`) are listed with non-zero sizes. Report the release URL to the user.
+Confirm the release title, tag, and that all Step 9 assets are listed with the
+expected sizes. Report the release URL to the user.

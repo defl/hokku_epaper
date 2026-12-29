@@ -23,7 +23,12 @@ from hokku.webserver.image_record import ConvertStatus, ImageRecord
 from hokku.webserver.labels import matches_labels
 from hokku.webserver.orientation import Orientation
 from hokku.webserver.screen_config import ScreenConfig
-from hokku.webserver.screen_headers import battery_percent, parse_battery_header
+from hokku.webserver.screen_headers import (
+    advertises_ota,
+    battery_percent,
+    parse_battery_header,
+    reports_f13_trial,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +74,6 @@ class ScreenTelemetryEntry:
     last_sleep_seconds: int | None
     last_served: str | None
     battery_mv: int | None
-    battery_percent: int | None
     battery_seen_at: float | None
     frame_state: dict | None
     last_log: str
@@ -79,6 +83,8 @@ class ScreenTelemetryEntry:
     # WiFi MAC (lowercase aa:bb:cc:dd:ee:ff), the durable per-device key. None
     # until the device runs firmware new enough to send X-Screen-Mac.
     mac: str | None = None
+    # The pin survives a downgrade, but name-only firmware cannot adopt a rename.
+    mac_reported: bool = False
     # Deep-sleep oscillator-drift calibration, pinned to this record.
     #   cal_ppm      — the device's most recently reported correction.
     #   cal_mean_ppm — the server's long-term mean, handed back as a cold-start
@@ -87,15 +93,27 @@ class ScreenTelemetryEntry:
     cal_ppm: int | None = None
     cal_mean_ppm: float | None = None
     cal_samples: int = 0
-    # Last OTA config-migration failure for this screen. A non-None value signals
-    # a should-never-happen bug (the server could not build a config for the new
-    # firmware schema); surfaced prominently in the dashboard. Cleared once the
-    # screen successfully reports the bundled firmware version.
+    # Last OTA error (migration failure, exhausted retries or rollback).
     ota_error: str | None = None
     ota_error_at: float | None = None
     # Hardware model this screen self-reported via X-Screen-Model (e.g.
     # "huessen_epf1301", "bigme_f7"). None until the screen first identifies.
     screen_model: str | None = None
+
+    @property
+    def battery_percent(self) -> int | None:
+        # Never trust estimates cached by older servers with a different curve.
+        return battery_percent(self.battery_mv, self.screen_model)
+
+    @property
+    def ota_capable(self) -> bool:
+        if self.screen_model == "bigme_f13" and not self.renamable:
+            return False
+        return advertises_ota(self.frame_state, self.screen_model)
+
+    @property
+    def renamable(self) -> bool:
+        return self.mac is not None and self.mac_reported
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -110,7 +128,6 @@ class ScreenTelemetryEntry:
             last_sleep_seconds=d.get("last_sleep_seconds"),
             last_served=d.get("last_served"),
             battery_mv=d.get("battery_mv"),
-            battery_percent=d.get("battery_percent"),
             battery_seen_at=d.get("battery_seen_at"),
             frame_state=d.get("frame_state"),
             last_log=d.get("last_log", ""),
@@ -118,6 +135,7 @@ class ScreenTelemetryEntry:
             firmware_version=d.get("firmware_version"),
             firmware_build=d.get("firmware_build"),
             mac=d.get("mac"),
+            mac_reported=d.get("mac_reported", bool(d.get("mac"))),
             cal_ppm=d.get("cal_ppm"),
             cal_mean_ppm=d.get("cal_mean_ppm"),
             cal_samples=int(d.get("cal_samples", 0)),
@@ -147,12 +165,16 @@ class ServeScheduler:
         # For a version UPGRADE we keep signalling until the device reports the
         # target version (bounded auto-retry, so a dropped download self-heals);
         # for a same-version RE-FLASH we can't confirm by version, so it stays a
-        # one-shot (consumed via take_ota_pending). _ota_reflash marks the latter;
+        # one-shot. F13 keeps the receipt open even for this one-shot signal.
         # _ota_attempts counts signals for the retry cap. All persisted so a
         # pending request survives a server restart.
         self._ota_pending: set[str] = set()
         self._ota_reflash: set[str] = set()
         self._ota_attempts: dict[str, int] = {}
+        # Only a request made for an identified, A/B-capable F13 gets a
+        # target. Never manufacture one from a trial poll or a name-only flag.
+        self._f13_targets: dict[str, str] = {}
+        self._f13_trials: set[str] = set()
         self._last_served: tuple[str, float] | None = None
         self._next_for: dict[Orientation, str | None] = dict.fromkeys(Orientation, None)
         self._load()
@@ -329,7 +351,6 @@ class ServeScheduler:
                 last_sleep_seconds=None,
                 last_served=None,
                 battery_mv=None,
-                battery_percent=None,
                 battery_seen_at=None,
                 frame_state=None,
                 last_log="",
@@ -347,12 +368,34 @@ class ServeScheduler:
             self._by_mac[mac] = sid
         return sid
 
-    def identify(self, name: str, mac: str | None) -> str:
+    def identify(
+        self,
+        name: str,
+        mac: str | None,
+        model: str | None = None,
+        frame_state: dict | None = None,
+    ) -> str:
         """The name the server knows this device by, registering it if new.
 
         This is the name to use for everything about the request and to send
         back to the device (see _resolve_or_create_sid_locked for who wins)."""
         with self._lock:
+            prior = self._resolve_sid_locked(name, mac)
+            if prior and model:
+                entry = self._screens[prior]
+                known = entry.screen_model
+                if known and known != model and "bigme_f13" in (known, model):
+                    raise ValueError("Screen model conflicts with the registered device")
+                # Name-only guarded firmware can still check in after a downgrade,
+                # but a name is never authority for a pinned frame's OTA receipt.
+                if (
+                    known == "bigme_f13"
+                    and entry.mac
+                    and not mac
+                    and frame_state
+                    and ("ota_trial" in frame_state or advertises_ota(frame_state, model))
+                ):
+                    raise ValueError("F13 OTA check-in requires the registered screen MAC")
             sid = self._resolve_or_create_sid_locked(name, mac)
             self._save()
             return self._screens[sid].name
@@ -413,6 +456,7 @@ class ServeScheduler:
         screen_model: str | None = None,
         mac: str | None = None,
         cal_ppm: int | None = None,
+        ota_version: str | None = None,
     ) -> str:
         """Record one screen check-in. Resolves (or creates) the record by MAC or
         name, folds any reported cal_ppm into the pinned long-term mean, and
@@ -444,15 +488,11 @@ class ServeScheduler:
                 if fs_mv is not None:
                     battery_mv = fs_mv
 
-            bat_pct = None
             bat_mv_value = existing.battery_mv if existing else None
             bat_seen = existing.battery_seen_at if existing else None
             if battery_mv is not None and battery_mv > 0:
                 bat_mv_value = int(battery_mv)
-                bat_pct = battery_percent(battery_mv)
                 bat_seen = now
-            elif existing:
-                bat_pct = existing.battery_percent
 
             fs_with_meta = None
             if frame_state:
@@ -468,6 +508,8 @@ class ServeScheduler:
                 last_log = log
                 last_log_at = now
 
+            model = screen_model or (existing.screen_model if existing else None)
+
             self._screens[sid] = ScreenTelemetryEntry(
                 name=self._screens[sid].name,  # the server's name, not the reported one
                 ip=screen_ip,
@@ -478,26 +520,25 @@ class ServeScheduler:
                 if served_name is not None
                 else (existing.last_served if existing else None),
                 battery_mv=bat_mv_value,
-                battery_percent=bat_pct,
                 battery_seen_at=bat_seen,
-                frame_state=fs_with_meta
-                if fs_with_meta is not None
-                else (existing.frame_state if existing else None),
+                # Capabilities belong to the current firmware, not a previous boot.
+                frame_state=fs_with_meta,
                 last_log=last_log,
                 last_log_at=last_log_at,
                 firmware_version=firmware_version
                 or (existing.firmware_version if existing else None),
                 firmware_build=firmware_build or (existing.firmware_build if existing else None),
                 mac=(mac or (existing.mac if existing else None)),
+                mac_reported=mac is not None,
                 cal_ppm=last_cal_ppm,
                 cal_mean_ppm=cal_mean,
                 cal_samples=cal_n,
-                # OTA error is sticky across normal polls; cleared explicitly via
-                # clear_ota_error (e.g. once the screen reports the new version).
+                # A receipt below can clear an earlier error on this same poll.
                 ota_error=existing.ota_error if existing else None,
                 ota_error_at=existing.ota_error_at if existing else None,
-                screen_model=screen_model or (existing.screen_model if existing else None),
+                screen_model=model,
             )
+            self._observe_ota_locked(sid, firmware_version, ota_version)
             self._save()
             return sid
 
@@ -517,32 +558,54 @@ class ServeScheduler:
         with self._lock:
             return {t.screen_model for t in self._screens.values() if t.screen_model is not None}
 
-    def get_screen_model(self, name: str) -> str | None:
-        """The hardware model a screen last self-identified as, or None if unseen."""
+    def get_screen(self, name: str) -> ScreenTelemetryEntry | None:
+        """The latest immutable telemetry for one screen, or None if unseen."""
         with self._lock:
             sid = self._resolve_sid_locked(name, None)
-            t = self._screens.get(sid) if sid else None
-            return t.screen_model if t else None
+            return self._screens.get(sid) if sid else None
+
+    def get_screen_model(self, name: str) -> str | None:
+        """The hardware model a screen last self-identified as, or None if unseen."""
+        entry = self.get_screen(name)
+        return entry.screen_model if entry else None
 
     # ── OTA: per-screen update request + migration errors ─────────
 
-    def set_ota_pending(self, name: str, enabled: bool, reflash: bool = False) -> None:
+    def set_ota_pending(
+        self,
+        name: str,
+        enabled: bool,
+        reflash: bool = False,
+        *,
+        f13_target: str | None = None,
+    ) -> None:
         """Set/clear the 'update firmware on next refresh' flag.
 
         ``reflash=True`` marks a same-version re-flash (device already on the
         target version) — signalled one-shot, since success can't be confirmed
         by a version change. Otherwise it's an upgrade: signalled repeatedly
-        until the device reports the target version, capped by note_ota_signal.
+        until the device reports the target version, capped by ota_signal_for.
         """
         logger.info("OTA pending for %r -> %s (reflash=%s)", name, enabled, reflash)
         with self._lock:
             if enabled:
-                sid = self._resolve_or_create_sid_locked(name, None)
+                sid = self._resolve_sid_locked(name, None)
+                if f13_target:
+                    if sid is None:
+                        raise ValueError("F13 is no longer registered under this name")
+                    entry = self._screens[sid]
+                    if entry.screen_model != "bigme_f13" or not entry.ota_capable:
+                        raise ValueError("F13 is not advertising OTA support")
+                    if sid in self._f13_trials:
+                        raise ValueError("F13 is awaiting boot confirmation")
+                if sid is None:
+                    sid = self._resolve_or_create_sid_locked(name, None)
+                self._clear_ota_pending_locked(sid)
+                if f13_target:
+                    self._f13_targets[sid] = f13_target
                 self._ota_pending.add(sid)
                 if reflash:
                     self._ota_reflash.add(sid)
-                else:
-                    self._ota_reflash.discard(sid)
                 self._ota_attempts[sid] = 0
             else:
                 sid = self._resolve_sid_locked(name, None)
@@ -556,20 +619,110 @@ class ServeScheduler:
             sid = self._resolve_sid_locked(name, None)
             return sid is not None and sid in self._ota_pending
 
-    def is_ota_reflash(self, name: str) -> bool:
-        """Whether the pending update is a same-version re-flash (one-shot)."""
+    def is_awaiting_ota_confirmation(self, name: str) -> bool:
         with self._lock:
-            sid = self._resolve_sid_locked(name, None)
-            return sid is not None and sid in self._ota_reflash
+            sid = self._by_name.get(name)
+            return sid is not None and sid in self._f13_trials
 
-    def note_ota_signal(self, name: str) -> int:
-        """Record that an upgrade was signalled; return the running attempt count."""
+    def _fail_ota_locked(self, sid: str, message: str) -> None:
+        entry = self._screens[sid]
+        logger.error("OTA failed for %r: %s", entry.name, message)
+        self._clear_ota_pending_locked(sid)
+        self._screens[sid] = replace(entry, ota_error=message, ota_error_at=time.time())
+
+    def _observe_ota_locked(self, sid: str, reported: str | None, selected: str | None) -> None:
+        """Process receipts on every check-in, including scheduled KEEP responses.
+
+        Use this request's version, not telemetry's last-known version. The
+        library selection may change while a candidate is booting.
+        """
+        entry = self._screens[sid]
+        target = self._f13_targets.get(sid)
+        if target:
+            if entry.screen_model != "bigme_f13" or not entry.mac_reported:
+                self._clear_ota_pending_locked(sid)
+                return
+            if sid in self._f13_trials:
+                if reported and reported != target:
+                    self._fail_ota_locked(sid, f"OTA rollback from {target} to {reported}")
+                    return
+                if not reported or not entry.ota_capable:
+                    return
+            elif not entry.ota_capable:
+                if (
+                    self._ota_attempts.get(sid, 0) > 0
+                    and reported == target
+                    and reports_f13_trial(entry.frame_state)
+                ):
+                    self._f13_trials.add(sid)
+                else:
+                    # Conversion/guarded firmware is not a trial receipt.
+                    self._clear_ota_pending_locked(sid)
+                return
+            elif sid in self._ota_reflash and reported and reported != target:
+                self._fail_ota_locked(sid, f"Expected {target} for reflash but found {reported}")
+                return
+            elif (
+                selected
+                and selected != target
+                and (reported != target or not self._ota_attempts.get(sid))
+            ):
+                self._fail_ota_locked(sid, f"Firmware selection changed during OTA to {target}")
+                return
+        elif entry.screen_model == "bigme_f13":
+            if sid in self._ota_pending:
+                # Stale, unbound work from a previous server or guarded build.
+                self._clear_ota_pending_locked(sid)
+            if not entry.ota_capable:
+                return
+
+        if not reported or reported != (target or selected):
+            return
+        # An unsent reflash already matches the target. On F13 the one
+        # signal stays pending until a subsequent confirmed boot.
+        if sid in self._ota_reflash:
+            if target and not self._ota_attempts.get(sid):
+                return
+            if target:
+                self._clear_ota_pending_locked(sid)
+        elif sid in self._ota_pending:
+            self._clear_ota_pending_locked(sid)
+        if entry.ota_error is not None:
+            self._screens[sid] = replace(entry, ota_error=None, ota_error_at=None)
+
+    def ota_signal_for(
+        self, sid: str, model: str, mac: str | None, version: str, max_attempts: int
+    ) -> bool:
+        """Consume one signal for a successful image poll, never a KEEP.
+
+        Use the check-in's stable sid, not a name that could have been
+        reassigned while the response was being prepared.
+        """
         with self._lock:
-            sid = self._resolve_or_create_sid_locked(name, None)
-            n = self._ota_attempts.get(sid, 0) + 1
-            self._ota_attempts[sid] = n
+            if sid not in self._ota_pending or sid in self._f13_trials:
+                return False
+            entry = self._screens[sid]
+            if entry.screen_model != model or not entry.ota_capable:
+                return False
+            if model == "bigme_f13" and (
+                not mac or mac != entry.mac or version != self._f13_targets.get(sid)
+            ):
+                return False
+            reflash = sid in self._ota_reflash
+            if reflash and model != "bigme_f13":
+                return self.take_ota_pending(entry.name)
+            attempts = self._ota_attempts.get(sid, 0)
+            if reflash and attempts:
+                return False
+            if attempts >= max_attempts:
+                self._fail_ota_locked(
+                    sid, f"OTA to {version} did not take after {max_attempts} attempts"
+                )
+                self._save()
+                return False
+            self._ota_attempts[sid] = attempts + 1
             self._save()
-            return n
+            return True
 
     def clear_ota_pending(self, name: str) -> None:
         """Clear the pending flag + retry state (on confirmed success or give-up)."""
@@ -593,6 +746,8 @@ class ServeScheduler:
         self._ota_pending.discard(sid)
         self._ota_reflash.discard(sid)
         self._ota_attempts.pop(sid, None)
+        self._f13_targets.pop(sid, None)
+        self._f13_trials.discard(sid)
 
     def get_screen_firmware_version(self, name: str) -> str | None:
         """The screen's currently-running firmware version. Prefers the value from
@@ -823,6 +978,18 @@ class ServeScheduler:
             self._ota_attempts = {
                 s: v for s, v in attempts.items() if isinstance(s, str) and isinstance(v, int)
             }
+        for sid, target in data.get("f13_ota_targets", {}).items():
+            entry = self._screens.get(sid)
+            if (
+                sid in self._ota_pending
+                and entry
+                and entry.screen_model == "bigme_f13"
+                and entry.mac
+                and isinstance(target, str)
+                and target
+            ):
+                self._f13_targets[sid] = target
+        self._f13_trials = self._f13_targets.keys() & data.get("f13_ota_trials", [])
         self._rebuild_indexes_locked()
 
     def _load_screens_legacy(self, data: dict) -> None:
@@ -877,5 +1044,7 @@ class ServeScheduler:
             "ota_pending": sorted(self._ota_pending),
             "ota_reflash": sorted(self._ota_reflash),
             "ota_attempts": dict(self._ota_attempts),
+            "f13_ota_targets": self._f13_targets,
+            "f13_ota_trials": sorted(self._f13_trials),
         }
         self._atomic_write_json(payload)

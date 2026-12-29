@@ -126,12 +126,15 @@ static void test_wifi_cached_bool(void)
     CHECK(strstr(buf, "\"wifi_cached\":false") != NULL, "frame_state: wifi_cached renders as a JSON bool");
 }
 
-static void test_always_ota_capable(void)
+static void test_ota_capability(void)
 {
     char buf[512];
     frame_state_t fs = base_fs();
     frame_state_build(buf, sizeof(buf), &fs);
-    CHECK(strstr(buf, "\"ota\":1}") != NULL, "frame_state: always advertises ota:1");
+    CHECK(strstr(buf, "\"ota\":1}") != NULL, "frame_state: ordinary A/B screen");
+    fs.ota_blocked = true;
+    frame_state_build(buf, sizeof(buf), &fs);
+    CHECK(strstr(buf, "\"ota\":0}") != NULL, "frame_state: fallback protected from server OTA");
 }
 
 static void test_epoch_beyond_int32(void)
@@ -188,7 +191,7 @@ int main(void)
     test_cal_ppm_omitted_when_unknown();
     test_cal_ppm_negative();
     test_wifi_cached_bool();
-    test_always_ota_capable();
+    test_ota_capability();
     test_epoch_beyond_int32();
     TEST_MAIN_END();
 }

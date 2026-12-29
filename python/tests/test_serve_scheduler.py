@@ -154,6 +154,123 @@ def test_telemetry_record(app_config: AppConfig):
     assert s.battery_percent is not None and 0 <= s.battery_percent <= 100
 
 
+def test_f13_legacy_battery_estimate_does_not_survive_reload(app_config: AppConfig):
+    path = Path(app_config.cache_dir) / "serve_scheduler.json"
+    entry = {"screen_model": "bigme_f13", "battery_mv": 4130, "battery_percent": 100}
+    path.write_text(json.dumps({"screens": {"bigme-f13": entry}}))
+    scheduler = ServeScheduler(SingleThreadedImageManager(app_config))
+    screen = scheduler.screens()["bigme-f13"]
+    assert screen.battery_mv == 4130 and screen.battery_percent is None
+
+
+def test_f13_trial_rollback_survives_rename_restart_and_library_change(app_config):
+    manager = SingleThreadedImageManager(app_config)
+    scheduler = ServeScheduler(manager)
+    mac = "02:12:34:ab:cd:ef"
+
+    def poll(version, state, selected="1.4.0"):
+        sid = scheduler.record_screen_call(
+            "original",
+            "1.1.1.1",
+            300,
+            "photo.png",
+            None,
+            state,
+            firmware_version=version,
+            screen_model="bigme_f13",
+            mac=mac,
+            ota_version=selected,
+        )
+        return scheduler.ota_signal_for(sid, "bigme_f13", mac, selected, 5)
+
+    assert not poll("1.3.0", {"ota": 1})
+    scheduler.set_ota_pending("original", True, f13_target="1.4.0")
+    assert poll("1.3.0", {"ota": 1})
+    scheduler.rename_screen("original", "Hall")
+    scheduler = ServeScheduler(manager)
+    assert not poll("1.4.0", {"ota": 0, "ota_trial": 1}, selected="1.5.0")
+    assert scheduler.is_awaiting_ota_confirmation("Hall")
+    scheduler = ServeScheduler(manager)
+    assert not poll("1.3.0", {"ota": 1}, selected="1.5.0")
+    assert not scheduler.is_ota_pending("Hall")
+    assert not scheduler.is_awaiting_ota_confirmation("Hall")
+    scheduler = ServeScheduler(manager)
+    assert not poll("1.3.0", {"ota": 1})
+    error = scheduler.screens()["Hall"].ota_error
+    assert error and "rollback" in error and "1.4.0" in error and "1.3.0" in error
+
+
+def test_f13_reflash_cannot_follow_a_changed_library_pin(app_config):
+    scheduler = ServeScheduler(SingleThreadedImageManager(app_config))
+    mac = "02:12:34:ab:cd:ef"
+    scheduler.record_screen_call(
+        "Den",
+        "1.1.1.1",
+        300,
+        None,
+        None,
+        {"ota": 1},
+        screen_model="bigme_f13",
+        mac=mac,
+        firmware_version="1.3.0",
+    )
+    scheduler.set_ota_pending("Den", True, reflash=True, f13_target="1.3.0")
+    sid = scheduler.record_screen_call(
+        "Den",
+        "1.1.1.1",
+        300,
+        "photo.png",
+        None,
+        {"ota": 1},
+        ota_version="1.4.0",
+        screen_model="bigme_f13",
+        mac=mac,
+        firmware_version="1.3.0",
+    )
+    assert not scheduler.ota_signal_for(sid, "bigme_f13", mac, "1.4.0", 5)
+    assert not scheduler.is_ota_pending("Den")
+    error = scheduler.screens()["Den"].ota_error
+    assert error and "selection changed" in error
+
+
+def test_f13_trial_cannot_arm_an_update_or_revive_a_cancelled_request(app_config):
+    scheduler = ServeScheduler(SingleThreadedImageManager(app_config))
+    mac = "02:12:34:ab:cd:ef"
+
+    def poll(version, state):
+        return scheduler.record_screen_call(
+            "Den",
+            "1.1.1.1",
+            300,
+            None,
+            None,
+            state,
+            firmware_version=version,
+            screen_model="bigme_f13",
+            mac=mac,
+            ota_version="1.4.0",
+        )
+
+    trial = {"ota": 0, "ota_trial": 1}
+    poll("1.4.0", trial)
+    assert not scheduler.is_ota_pending("Den")
+    poll("1.3.0", {"ota": 1})
+    scheduler.set_ota_pending("Den", True, f13_target="1.4.0")
+    # A KEEP response has not actually signalled the queued update.
+    poll("1.4.0", trial)
+    assert not scheduler.is_ota_pending("Den")
+    sid = poll("1.3.0", {"ota": 1})
+    scheduler.set_ota_pending("Den", True, f13_target="1.4.0")
+    assert scheduler.ota_signal_for(sid, "bigme_f13", mac, "1.4.0", 5)
+    scheduler.clear_ota_pending("Den")
+    poll("1.4.0", trial)
+    assert not scheduler.is_ota_pending("Den")
+    assert not scheduler.is_awaiting_ota_confirmation("Den")
+    poll("1.3.0", {"ota": 1})
+    assert not scheduler.ota_signal_for(sid, "bigme_f13", mac, "1.4.0", 5)
+    assert scheduler.screens()["Den"].ota_error is None
+
+
 def test_cal_mean_accumulates_and_seeds(app_config: AppConfig):
     """Reported cal_ppm folds into a MAC-pinned mean; cal_seed_for returns it."""
     mgr = SingleThreadedImageManager(app_config)

@@ -53,6 +53,7 @@ typedef struct {
     GPIO_InitParam cfg;
     int           latch;
     unsigned      inits, writes, reads;
+    unsigned      output_enables;
 } sim_pin;
 
 typedef struct {
@@ -62,6 +63,7 @@ typedef struct {
      * over the SoC pull when ext_driven is set. */
     int      ext_driven[GPIO_PORT_NUM][GPIO_PIN_NUM];
     int      ext_level[GPIO_PORT_NUM][GPIO_PIN_NUM];
+    uint64_t usb_release_us;   /* PA6 returns to high impedance on unplug */
 
     /* panel model inputs */
     int      present[3];       /* [SIM_LEFT], [SIM_RIGHT] answer on MISO */
@@ -70,18 +72,19 @@ typedef struct {
     int      miso_float;       /* PA20 level when no controller drives it */
     uint64_t busy_reset_ms;    /* busy after RESET rises */
     uint64_t busy_cmd_ms[256]; /* busy after command N (0: none) ... */
+    uint64_t busy_delay_ms[256]; /* command accepted before BUSY asserts */
     uint8_t  cmd_len[256];     /* ... once this many bytes, command included, arrived */
 
     /* panel model state */
     int      powered;
     unsigned power_ons;
-    uint64_t busy_until_us;
+    uint64_t busy_from_us, busy_until_us;
     unsigned sel;              /* chips currently selected */
     int      txn_open;
     sim_txn  cur;
     unsigned cur_bits;
     unsigned shift;
-    int      last_lvl[GPIO_PIN_NUM];  /* port A levels at the last update */
+    int      last_clk, last_reset;
     unsigned reset_pulses;
     uint64_t reset_fell_us, last_reset_low_us;
     uint64_t last_reset_rise_us;
@@ -94,11 +97,12 @@ typedef struct {
     unsigned bits_while_busy;      /* bits clocked with BUSY low */
     unsigned miso_contention;      /* PA20 sampled with both chips selected */
     unsigned read_non_input;       /* BUSY/MISO read while not an input */
-    unsigned led_both_on;          /* PA12 and PB3 both sinking at once */
 
     /* ADC */
-    HAL_Status    adc_init_result, adc_conv_result;
-    uint32_t      adc_raw;
+    HAL_Status    adc_init_result, adc_conv_result, adc_deinit_result;
+    uint32_t      adc_raw[10];
+    unsigned      adc_index, adc_fail_index;
+    uint32_t      adc_timeout_ms;
     unsigned      adc_inits, adc_deinits, adc_convs;
     int           adc_open;
     ADC_InitParam adc_param;

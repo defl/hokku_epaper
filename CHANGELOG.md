@@ -5,11 +5,13 @@
 ### Experimental
 
 - [Bigme F13](docs/screens/bigme_f13/README.md): 13.3" rendering, board firmware
-  1.2.5 and local USB tools for one verified stock layout. The separate
-  guarded build keeps the factory slot, requires two successful timer wakes
-  before installation and has no OTA path. No trial or guarded build ships.
-  Read the boot recovery limits first. No F13 flashing from the web UI.
-- Bigme F7 1.2.18 rejects trial and wrong-model OTA images, adds `status` to
+  1.2.6 and local USB tools for one verified stock layout. The production
+  profile adds dashboard identity, naming, telemetry, clock correction,
+  adaptive retries, USB control and automatic startup. Wireless updates
+  require two production slots; the factory app cannot be erased by an OTA
+  request. Distribution remains gated on physical validation. The web UI
+  guides local setup rather than writing an unverified frame.
+- Bigme F7 1.2.19 rejects trial and wrong-model OTA images, adds `status` to
   the serial console and no longer logs Wi-Fi names. The two Bigme models
   share a USB ID; select the correct model before connecting.
 

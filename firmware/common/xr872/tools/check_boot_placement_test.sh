@@ -50,6 +50,11 @@ expect "(b) blx rN outside the allowed list" 1 \
 expect "(b2) bx rN (not lr) outside the allowed list" 1 \
 "$XIPF"'00200000 <root>:\n  200000:\tbx\tr2\n\n'"$LEAF"
 
+expect "ok: Thumb-2 single-register return" 0 \
+"$XIPF"'00200000 <root>:\n  200000:\tpush\t{lr}\n  200002:\tldr.w\tpc, [sp], #4\n\n'"$LEAF"
+
+expect "non-return load via sp" 1 \
+"$XIPF"'00200000 <root>:\n  200000:\tldr.w\tpc, [sp, #4]\n\n'"$LEAF"
 expect "(b3) ldr pc outside the allowed list" 1 \
 "$XIPF"'00200000 <root>:\n  200000:\tldr.w\tpc, [r3, #4]\n\n'"$LEAF"
 

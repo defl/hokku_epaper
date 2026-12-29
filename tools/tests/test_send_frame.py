@@ -64,7 +64,9 @@ class FakeXR872:
                 self._tx += f"DONE {crc:08X}\r\n".encode()
                 self._tx += b"hokku: frame received - refreshing\r\n"
                 self._tx += b"REFRESHED\r\n"
-        elif data == b"frame\r\n":
+        elif data == b"frame\r\n" and self.announce == 960_000:
+            self._tx += b"FRAME CRC32 REQUIRED\r\n"
+        elif data.startswith(b"frame ") or data == b"frame\r\n":
             self._uploading = True
             self._tx += f"READY {self.announce} {sf.CHUNK_BYTES}\r\n".encode()
         elif data == b"interactive on\r\n":
@@ -102,7 +104,8 @@ def test_f13_target_uploads_whole_frame_with_slow_acks(f13):
     assert sf.send_frame(cast(Serial, dev), data, "target", verbose=False)
 
     assert bytes(dev.received) == data
-    chunks = dev.writes[1:]
+    assert dev.writes[1] == f"frame {zlib.crc32(data):08X}\n".encode()
+    chunks = dev.writes[2:]
     assert len(chunks) == -(-len(data) // sf.CHUNK_BYTES)
     assert all(len(c) <= sf.CHUNK_BYTES for c in chunks)
 
@@ -112,7 +115,7 @@ def test_missing_ack_aborts_within_bound(monkeypatch, f13):
     data = sf.solid_frame(f13, 0)
     dev = FakeXR872(announce=len(data), ack_stall_reads=10**9)
     assert not sf.send_frame(cast(Serial, dev), data, "black", verbose=False)
-    assert len(dev.writes) == 2  # `frame`, then the first chunk only
+    assert len(dev.writes) == 3  # frame, CRC, then the first chunk only
 
 
 def test_wrong_model_frame_is_refused_before_any_chunk(f13):

@@ -100,9 +100,37 @@ static const struct cmd_data g_main_cmds[] = {
 #include "led.h"
 
 /* The console of the shared XR872 application. Defined in hokku_app.c. */
-extern int      hokku_wifi_provision(const char *ssid, const char *psk);
 extern void     hokku_ota_manual(void);
-extern int      hokku_frame_receive(void);
+#if HOKKU_BIGME_F13
+#include "frame_check.h"
+extern int      hokku_frame_receive(uint32_t expected_crc);
+#include "provision.h"
+#include "screen_ident.h"
+extern int hokku_console_ready(void);
+extern int hokku_provision(const char *url);
+extern int hokku_cfg_lock(void);
+extern void hokku_cfg_unlock(void);
+
+static enum cmd_status cmd_safe_upgrade(char *cmd)
+{
+    if (!hokku_console_ready() || !hokku_cfg_lock())
+        return CMD_STATUS_FAIL;
+    enum cmd_status result = cmd_upgrade_exec(cmd);
+    hokku_cfg_unlock();
+    return result;
+}
+
+static enum cmd_status cmd_provision_exec(char *cmd)
+{
+    /* Only the URL is a console argument; the credential packet bypasses echo.
+     * Do not retain a provisioning command in console recall. */
+    int result = hokku_provision(cmd);
+    memset(cmd, 0, strlen(cmd));
+    return result == 0 ? CMD_STATUS_ACKED : CMD_STATUS_FAIL;
+}
+#else
+extern int hokku_frame_receive(void);
+extern int hokku_wifi_provision(const char *ssid, const char *psk);
 
 static const struct cmd_data g_net_cmds[] = {
     { "sta", cmd_wlan_sta_exec },
@@ -130,6 +158,7 @@ static enum cmd_status cmd_wifi_exec(char *cmd)
     hokku_wifi_provision(argv[0], argv[1]);
     return CMD_STATUS_ACKED;
 }
+#endif
 
 /*
  * `cfg ...` — inspect/change persistent app config (server URL, screen name,
@@ -142,7 +171,7 @@ static enum cmd_status cmd_wifi_exec(char *cmd)
  *   cfg power auto|sleep|awake
  *   cfg save
  */
-static enum cmd_status cmd_cfg_exec(char *cmd)
+static enum cmd_status cfg_command(char *cmd)
 {
     char           *argv[5];
     int             argc = cmd_parse_argv(cmd, argv, cmd_nitems(argv));
@@ -158,8 +187,7 @@ static enum cmd_status cmd_cfg_exec(char *cmd)
                c->power_mode == HOKKU_PWR_SLEEP ? "sleep" :
                c->power_mode == HOKKU_PWR_AWAKE ? "awake" : "auto",
                (unsigned)c->version);
-        /* diagnostics: confirm PA20 USB-detect polarity (bench=USB should read 1)
-         * and the best-effort VBAT reading before trusting AUTO/sleep. */
+        /* Both readings come from the selected board, not the shared pin map. */
         printf("cfg: usb_present=%d bat_mv=%u\n",
                led_usb_present(), (unsigned)hokku_battery_mv());
         return CMD_STATUS_ACKED;
@@ -176,11 +204,19 @@ static enum cmd_status cmd_cfg_exec(char *cmd)
         return CMD_STATUS_OK;
     }
     if (cmd_strcmp(argv[0], "server") == 0 && argc == 2) {
+#if HOKKU_BIGME_F13
+        if (!f13_url_valid(argv[1]) || strlen(argv[1]) >= sizeof(c->server_url))
+            return CMD_STATUS_INVALID_ARG;
+#endif
         strncpy(c->server_url, argv[1], HOKKU_URL_MAX - 1);
         c->server_url[HOKKU_URL_MAX - 1] = 0;
         return CMD_STATUS_OK;
     }
     if (cmd_strcmp(argv[0], "name") == 0 && argc == 2) {
+#if HOKKU_BIGME_F13
+        if (!hokku_screen_name_valid(argv[1]))
+            return CMD_STATUS_INVALID_ARG;
+#endif
         strncpy(c->screen_name, argv[1], HOKKU_NAME_MAX - 1);
         c->screen_name[HOKKU_NAME_MAX - 1] = 0;
         return CMD_STATUS_OK;
@@ -208,12 +244,20 @@ static enum cmd_status cmd_cfg_exec(char *cmd)
     return CMD_STATUS_INVALID_ARG;
 }
 
-/*
- * `ota` — trigger an A/B firmware update from the configured server right now.
- * Downloads /hokku/firmware.bin into the inactive slot, flips the boot cfg, and
- * reboots into it (rollback watchdog guards the new image). Used to test the OTA
- * path deterministically without waiting for a server-signalled update.
- */
+static enum cmd_status cmd_cfg_exec(char *cmd)
+{
+#if HOKKU_BIGME_F13
+    if (!hokku_cfg_lock())
+        return CMD_STATUS_FAIL;
+#endif
+    enum cmd_status status = cfg_command(cmd);
+#if HOKKU_BIGME_F13
+    hokku_cfg_unlock();
+#endif
+    return status;
+}
+
+/* Manual updates use the same slot, pending and identity checks as a poll. */
 static enum cmd_status cmd_hokku_ota_exec(char *cmd)
 {
     (void)cmd;
@@ -231,10 +275,19 @@ static enum cmd_status cmd_hokku_ota_exec(char *cmd)
  */
 static enum cmd_status cmd_frame_exec(char *cmd)
 {
+#if HOKKU_BIGME_F13
+    uint32_t expected;
+    if (!cmd || !*cmd) {
+        printf("FRAME CRC32 REQUIRED\r\n");
+        return CMD_STATUS_ACKED;
+    }
+    if (!parse_frame_crc(cmd, &expected))
+        return CMD_STATUS_INVALID_ARG;
+    hokku_frame_receive(expected);
+#else
     (void)cmd;
-    /* No cmd_write_respond here: hokku_frame_receive prints READY itself and
-     * then takes the UART, so an extra ACK line would land mid-handshake. */
     hokku_frame_receive();
+#endif
     return CMD_STATUS_ACKED;
 }
 
@@ -276,12 +329,20 @@ static enum cmd_status cmd_interactive_exec(char *cmd)
 }
 
 static const struct cmd_data g_main_cmds[] = {
+#if HOKKU_BIGME_F13
+    { "provision", cmd_provision_exec },
+#else
     { "net",     cmd_net_exec },
     { "wifi",    cmd_wifi_exec },
+#endif
     { "cfg",     cmd_cfg_exec },
     { "ota",     cmd_hokku_ota_exec },
     { "frame",   cmd_frame_exec },
+#if HOKKU_BIGME_F13
+    { "upgrade", cmd_safe_upgrade },
+#else
     { "upgrade", cmd_upgrade_exec },
+#endif
     { "interactive", cmd_interactive_exec },
     { "status",  cmd_status_exec },
 };
@@ -292,6 +353,9 @@ void main_cmd_exec(char *cmd)
 #if HOKKU_GUARDED
     /* One owner of the UART, station, panel and flash at a time. */
     if (!guarded_idle())
+        return;
+#elif HOKKU_BIGME_F13 && !HOKKU_TRIAL
+    if (!hokku_console_ready() && strcmp(cmd, "status"))
         return;
 #endif
     cmd_main_exec(cmd, g_main_cmds, cmd_nitems(g_main_cmds));

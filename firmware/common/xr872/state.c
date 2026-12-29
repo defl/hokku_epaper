@@ -25,6 +25,12 @@
 
 /* The wear figures in state.h assume a 64-byte record. */
 typedef char hokku_state_size_check[(sizeof(hokku_state_t) == 64) ? 1 : -1];
+#if HOKKU_BIGME_F13
+/* The local A/B enrollment tool reads this record before replacing OEM. */
+_Static_assert(offsetof(hokku_state_t, ota_pending) == 52 &&
+               offsetof(hokku_state_t, confirmed_slot) == 53 &&
+               offsetof(hokku_state_t, crc) == 56, "update the F13 installer ABI");
+#endif
 
 static hokku_state_t  g_state;
 static hokku_state_t  g_saved;      /* what flash holds, to skip unchanged writes */
@@ -85,6 +91,12 @@ int hokku_state_save(void)
     }
     if (fdcm_write(g_fdcm, &g_state, (uint16_t)sizeof(g_state)) != sizeof(g_state))
         return -1;
+#if HOKKU_BIGME_F13
+    hokku_state_t check;
+    if (fdcm_read(g_fdcm, &check, sizeof(check)) != sizeof(check) ||
+        memcmp(&check, &g_state, sizeof(check)) != 0)
+        return -1;
+#endif
     g_saved = g_state;
     return 0;
 }

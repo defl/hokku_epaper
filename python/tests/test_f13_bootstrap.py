@@ -10,6 +10,7 @@ import hashlib
 import shutil
 import struct
 import sys
+import zlib
 from pathlib import Path
 from typing import cast
 
@@ -18,7 +19,9 @@ from serial import Serial
 
 from hokku.common.xr872 import slots
 from hokku.common.xr872.flasher import ERASE_TYPE_4K, XR872Flasher, frame_getflashid
+from hokku.common.xr872.identity import StockIdentity
 from hokku.screens.bigme_f13 import bootstrap as b
+from hokku.screens.bigme_f13 import transition
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
@@ -157,8 +160,35 @@ def sha(image):
     return hashlib.sha256(image).hexdigest()
 
 
+def catch_session(device, absent=True):
+    """Simulate the application, USB enumeration and ROM on a single physical NOR."""
+    first, second = Port(), Port()
+    events = iter([first, None, second])
+
+    def open_port():
+        event = next(events)
+        if event is not None:
+            return cast(Serial, event)
+        if absent:
+            raise b.PortAbsent("absent")
+        raise OSError("busy")
+
+    def hammer(ser, duration):
+        if ser is first:
+            raise OSError("serial disconnect")
+        return True
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(b, "identify_stock", lambda ser: StockIdentity("bigme_f13", "2.2.8"))
+        patch.setattr(b, "hammer_sync", hammer)
+        patch.setattr(b, "XR872Flasher", lambda ser: device)
+        patch.setattr(device, "sync", lambda **kwargs: True)
+        return b.catch_brom(open_port, report=QUIET, sleep=lambda _: None)
+
+
 def prove(device, folder, stock):
     for _ in range(b.RECOVERY_PROOFS):
+        catch_session(device)
         b.record_entry(device, folder, stock, "catch", report=QUIET)
 
 
@@ -455,6 +485,323 @@ def test_guarded_uses_production_store_gate_but_is_not_ota(stock, tmp_path):
     assert device.data[b.STORE + 2 * b.SEC] == 0
 
 
+def installed_guarded(stock, tmp_path):
+    guarded = make_image(trial=True, app_tail=b"HOKKU_GUARDED:1; idle=1\0")
+    device, folder = staged(stock, tmp_path, guarded)
+    prove(device, folder, stock)
+    assert b.activate(
+        device,
+        folder,
+        stock,
+        guarded,
+        sha(guarded),
+        recovery="catch",
+        production_from_stock=True,
+        confirm=YES,
+        report=QUIET,
+    )
+    trial_boots(device)
+    legacy = bytearray(172)
+    legacy[:5] = b"F13J\x01"
+    url = b"http://192.168.1.2/hokku/screen/"
+    legacy[5] = len(url)
+    legacy[6 : 6 + len(url)] = url
+    legacy[70:75] = b"\x03\x08net"
+    legacy[104:112] = b"abcdefgh"
+    struct.pack_into("<I", legacy, 168, zlib.crc32(legacy[:168]))
+    device.data[b.STORE : b.STORE + 172] = legacy
+    struct.pack_into("<I", device.data, b.STORE + b.SEC, 0xF13504FB)
+    device.changes.clear()
+    device.log.clear()
+    device.ops = 0
+    return device, folder
+
+
+def transition_to(device, folder, stock, image, op, confirm=YES):
+    return transition.replace_inactive(
+        device,
+        folder,
+        stock,
+        image,
+        sha(image),
+        operation=op,
+        recovery="catch",
+        confirm=confirm,
+        report=QUIET,
+    )
+
+
+def select(device, folder, stock, image, slot, confirm=YES):
+    return transition.select_slot(
+        device,
+        folder,
+        stock,
+        image,
+        sha(image),
+        slot=slot,
+        recovery="catch",
+        confirm=confirm,
+        report=QUIET,
+    )
+
+
+def fdcm(payload, size):
+    bitmap = (size - 9) // (8 * len(payload) + 1) + 1
+    header = struct.pack("<IHH", 0xA55A5AA5, bitmap, len(payload))
+    return (header + b"\xfe".ljust(bitmap, b"\xff") + payload).ljust(size, b"\xff")
+
+
+def runtime(device, confirmed, pending=-1):
+    rec = bytearray(64)
+    struct.pack_into("<II", rec, 0, 0x48535354, 1)
+    rec[52:54] = bytes((pending + 1, confirmed + 1))
+    struct.pack_into("<I", rec, 56, zlib.crc32(rec[:56]))
+    device.data[b.STORE + b.SEC : b.STORE + 3 * b.SEC] = fdcm(rec, 2 * b.SEC)
+
+
+def production(device, folder, stock, image):
+    return b.activate(
+        device,
+        folder,
+        stock,
+        image,
+        sha(image),
+        recovery="catch",
+        production_from_stock=True,
+        confirm=YES,
+        report=QUIET,
+    )
+
+
+def paired(stock, tmp_path):
+    image = make_image(app_tail=b"enrolled")
+    d, folder = staged(stock, tmp_path, image)
+    prove(d, folder, stock)
+    assert production(d, folder, stock, image)
+    runtime(d, 1)
+    assert transition_to(d, folder, stock, image, "pair-slots")
+    d.changes.clear()
+    return d, folder, image
+
+
+@pytest.mark.parametrize("marker", [0xFC, 0xF8, 0xF0])
+def test_reactivation_requires_exact_digest_and_recognized_migrated_store(stock, tmp_path, marker):
+    d, folder = installed_guarded(stock, tmp_path)
+    image = make_image(app_tail=b"production")
+    assert transition_to(d, folder, stock, image, "promote")
+    assert production(d, folder, stock, image)
+    runtime(d, 1)
+    d.data[b.STORE + 0x100] = marker
+    if marker in (0xF8, 0xF0):
+        n = 98 if marker == 0xF0 else 15
+        d.data[b.STORE + 70 : b.STORE + 70 + n] = bytes(n)
+    cfg = struct.pack("<II", 0x484B4347, 2) + b"http://192.168.1.2/hokku/screen/"
+    d.data[b.STORE + 3 * b.SEC : b.STORE + 4 * b.SEC] = fdcm(bytes(236), b.SEC)
+    d.data[b.STORE + 4 * b.SEC : b.STORE_END] = fdcm(cfg.ljust(256, b"\0"), b.SEC)
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    before = bytes(d.data[b.STORE : b.STORE_END])
+    d.changes.clear()
+    with pytest.raises(ValueError, match="not the staged"):
+        production(d, folder, stock, make_image(app_tail=b"unrelated"))
+    for addr in (b.STORE + 6, b.STORE + 0x101, b.STORE + b.SEC + 8, b.STORE_END - 1):
+        d.data[addr] ^= 1
+        with pytest.raises(ValueError):
+            production(d, folder, stock, image)
+        d.data[addr] ^= 1
+    assert not d.changes
+    assert production(d, folder, stock, image)
+    assert d.data[b.STORE : b.STORE_END] == before
+
+
+@pytest.mark.parametrize("active", [0, 1])
+@pytest.mark.parametrize("target", ["blank", "foreign", "pending"])
+def test_ota_repair_resumes_then_returns_to_stock(stock, tmp_path, active, target):
+    d, folder, enrolled = paired(stock, tmp_path)
+    image = make_image(app_tail=b"confirmed ota" * 120)
+    source, peer = slots.SLOT_APP[active], slots.SLOT_APP[1 - active]
+    chain = b._chain(image).ljust(transition.APP_SIZE, b"\xff")
+    d.data[source : source + len(chain)] = chain
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = b.build_fdcm(active).ljust(b.OTA_SIZE, b"\xff")
+    runtime(d, active, 1 - active if target == "pending" else -1)
+    if target == "blank":
+        d.data[peer : peer + len(chain)] = b"\xff" * len(chain)
+    elif target == "foreign":
+        d.data[peer + len(chain) - 1] = 0  # stale OTA data deep in the owned region
+        d.data[peer : peer + 4] = b"junk"
+    else:
+        # Even a valid, previously tested image must not be selected while pending.
+        if active == 0:
+            with pytest.raises(ValueError, match="pending"):
+                select(d, folder, stock, enrolled, 1)
+        d.data[b.OTA_ADDR : b.SLOT1_APP] = b.build_fdcm(1 - active).ljust(b.OTA_SIZE, b"\xff")
+        with pytest.raises(ValueError, match="not confirmed"):
+            transition_to(d, folder, stock, enrolled, "repair-slot")
+        assert select(d, folder, stock, image, active)
+        d.changes.clear()
+    with pytest.raises(ValueError, match="Selected fallback"):
+        transition_to(d, folder, stock, enrolled, "repair-slot")
+    assert not transition_to(d, folder, stock, image, "repair-slot", NO)
+    assert not d.changes
+    before = bytes(d.data)
+    original = d.write_sector
+
+    def cut_header(addr, data):
+        if addr == peer:
+            d.fail_at, d.effect = d.ops + 1, "partial"
+        return original(addr, data)
+
+    d.write_sector = cut_header
+    with pytest.raises(OSError):
+        transition_to(d, folder, stock, image, "repair-slot")
+    assert not d.late_writes
+    assert d.data[peer + 512 : peer + len(chain)] == chain[512:]
+    d.write_sector = original
+    d.reconnect()
+    with pytest.raises(ValueError, match="pinned"):
+        transition_to(d, folder, stock, enrolled, "repair-slot")
+    d.data[peer + 2 * b.SEC] ^= 1
+    with pytest.raises(ValueError, match="Unrecognised"):
+        transition_to(d, folder, stock, image, "repair-slot")
+    d.data[peer + 2 * b.SEC] ^= 1
+    asked = []
+    assert transition_to(d, folder, stock, image, "repair-slot", lambda s: asked.append(s) or True)
+    assert asked == ["recovery-proven", f"replace-inactive-slot{1 - active}"]
+    assert d.changes[-1] == peer
+    assert d.data[peer : peer + len(chain)] == chain
+    assert d.data[:peer] == before[:peer]
+    assert d.data[peer + len(chain) :] == before[peer + len(chain) :]
+    if not active:
+        assert select(d, folder, stock, image, 1)
+    # Interrupt reconstructing factory after slot 0's production header is gone.
+    peer = b.BL_SIZE
+    d.write_sector = cut_header
+    with pytest.raises(OSError):
+        transition_to(d, folder, stock, image, "restore-factory")
+    d.write_sector = original
+    d.reconnect()
+    b.record_entry(d, folder, stock, "rescue", report=QUIET)
+    assert transition_to(d, folder, stock, image, "restore-factory")
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    assert b.restore(d, folder, stock, confirm=YES, report=QUIET)
+    assert d.data == stock
+
+
+@pytest.mark.parametrize("confirmed", [0, 1])
+def test_paired_rescue_survives_torn_selector_and_requires_recovery(stock, tmp_path, confirmed):
+    d, folder, image = paired(stock, tmp_path)
+    runtime(d, confirmed, 1 - confirmed)
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = bytes(b.OTA_SIZE)
+    b.record_entry(d, folder, stock, "rescue", report=QUIET)
+    assert b.status(d, folder, stock, report=QUIET) == "invalid"
+    with pytest.raises(ValueError):
+        transition_to(d, folder, stock, image, "repair-slot")
+    with pytest.raises(ValueError):
+        select(d, folder, stock, image, 1 - confirmed)
+    assert not d.changes
+    before = bytes(d.data)
+    assert select(d, folder, stock, image, confirmed)
+    assert d.data[: b.OTA_ADDR] == before[: b.OTA_ADDR]
+    assert d.data[b.SLOT1_APP :] == before[b.SLOT1_APP :]
+    runtime(d, confirmed, confirmed)
+    with pytest.raises(ValueError, match="pending"):
+        transition_to(d, folder, stock, image, "repair-slot")
+    state = b.load_state(folder, stock)
+    state["recovery"] = [{"entry": "catch", "at": str(n)} for n in range(2)]
+    b._save_state(folder, state)
+    with pytest.raises(ValueError, match="Recovery not proven"):
+        transition_to(d, folder, stock, image, "repair-slot")
+
+
+def test_guarded_promotion_and_reversible_pair(stock, tmp_path):
+    d, folder = installed_guarded(stock, tmp_path)
+    image = make_image(app_tail=b"production")
+    before = bytes(d.data)
+    assert not transition_to(d, folder, stock, image, "promote", NO) and not d.changes
+    assert transition_to(d, folder, stock, image, "promote")
+    assert (
+        d.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+        and d.data[b.SYSINFO_ADDR :] == before[b.SYSINFO_ADDR :]
+    )
+    assert d.changes[-1] == b.SLOT1_APP
+    assert b.activate(
+        d,
+        folder,
+        stock,
+        image,
+        sha(image),
+        recovery="catch",
+        production_from_stock=True,
+        confirm=YES,
+        report=QUIET,
+    )
+    d.changes.clear()
+    with pytest.raises(ValueError, match="runtime state"):
+        transition_to(d, folder, stock, image, "pair-slots")
+    assert not d.changes
+    at = b.STORE + b.SEC
+    struct.pack_into("<IHH", d.data, at, 0xA55A5AA5, 16, 64)
+    d.data[at + 8] = 0xFE
+    rec = bytearray(64)
+    struct.pack_into("<II", rec, 0, 0x48535354, 1)
+    rec[53] = 2
+    struct.pack_into("<I", rec, 56, zlib.crc32(rec[:56]))
+    d.data[at + 24 : at + 88] = rec
+    d.data[at + 24 + 52] = 1
+    with pytest.raises(ValueError, match="confirmation"):
+        transition_to(d, folder, stock, image, "pair-slots")
+    d.data[at + 24 + 52] = 0
+    assert not transition_to(
+        d, folder, stock, image, "pair-slots", lambda s: s != "replace-factory-slot0"
+    )
+    assert not d.changes
+    fallback = bytes(d.data[b.OTA_ADDR :])
+    assert transition_to(d, folder, stock, image, "pair-slots")
+    assert d.data[b.OTA_ADDR :] == fallback and d.data[: b.BL_SIZE] == stock[: b.BL_SIZE]
+    assert (
+        d.data[b.BL_SIZE : b.MAX_IMAGE] == d.data[b.SLOT1_APP : b.SLOT1_APP + transition.APP_SIZE]
+    )
+    assert d.changes[-1] == b.BL_SIZE
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = stock[b.OTA_ADDR : b.SLOT1_APP]
+    with pytest.raises(ValueError, match="selected slot"):
+        transition_to(d, folder, stock, image, "restore-factory")
+    assert select(d, folder, stock, image, 1)
+    assert transition_to(d, folder, stock, image, "restore-factory")
+    assert d.data[: b.OTA_ADDR] == stock[: b.OTA_ADDR] and d.data[b.OTA_ADDR :] == fallback
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    assert b.restore(d, folder, stock, confirm=YES, report=QUIET)
+    assert d.data == stock
+
+
+@pytest.mark.parametrize("effect", ["none", "partial", "full"])
+def test_interrupted_promotion_preserves_stock_and_never_trusts_unrelated_data(
+    stock, tmp_path, effect
+):
+    d, folder = installed_guarded(stock, tmp_path)
+    image = make_image(app_tail=b"production")
+    before = bytes(d.data)
+    original_write = d.write_sector
+
+    def fault(addr, data):
+        if addr == b.SLOT1_APP:
+            d.fail_at = d.ops + 1
+            d.effect = effect
+        return original_write(addr, data)
+
+    d.write_sector = fault
+    with pytest.raises(OSError):
+        transition_to(d, folder, stock, image, "promote")
+    assert d.late_writes == 0 and d.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+    d.write_sector = original_write
+    d.reconnect()
+    d.data[b.SLOT1_APP + 2 * b.SEC] = 0
+    with pytest.raises(ValueError, match="Unrecognised"):
+        transition_to(d, folder, stock, image, "promote")
+    d.data[b.SLOT1_APP + 2 * b.SEC] = 255
+    assert transition_to(d, folder, stock, image, "promote")
+    assert d.data[b.SLOT1_APP : b.SLOT1_APP + len(b._chain(image))] == b._chain(image)
+    assert d.data[b.SYSINFO_ADDR :] == before[b.SYSINFO_ADDR :]
+
+
 def test_activation_needs_recorded_or_declared_recovery(stock, tmp_path):
     image = make_image(trial=True)
     device, folder = staged(stock, tmp_path, image)
@@ -463,7 +810,10 @@ def test_activation_needs_recorded_or_declared_recovery(stock, tmp_path):
             device, folder, stock, image, sha(image), recovery="catch", confirm=YES, report=QUIET
         )
     b.record_entry(device, folder, stock, "rescue", report=QUIET)  # not independent
+    catch_session(device)
     b.record_entry(device, folder, stock, "catch", report=QUIET)
+    with pytest.raises(ValueError, match="No fresh"):
+        b.record_entry(device, folder, stock, "catch", report=QUIET)
     with pytest.raises(ValueError, match="1 of 2"):
         b.activate(
             device, folder, stock, image, sha(image), recovery="catch", confirm=YES, report=QUIET
@@ -479,7 +829,7 @@ def test_activation_needs_recorded_or_declared_recovery(stock, tmp_path):
         confirm=lambda a: asked.append(a) or True,
         report=QUIET,
     )
-    assert asked == ["external-recovery-tested", "activate-trial"]
+    assert asked == ["external-recovery-tested-twice", "activate-trial"]
     assert device.data[b.OTA_ADDR : b.SLOT1_APP] == SLOT1_FACTORY
 
 
@@ -846,24 +1196,26 @@ def test_mask_rom_catch_requires_a_fresh_stock_start(monkeypatch):
     assert device.ser is port and not proven
 
 
-def test_mask_rom_catch_counts_only_after_stock_disconnect(monkeypatch):
-    from hokku.common.xr872.identity import StockIdentity  # noqa: PLC0415
+@pytest.mark.parametrize("absent", [False, True])
+def test_mask_rom_catch_counts_only_after_observed_disappearance(stock, tmp_path, absent):
+    device, folder = Nor(stock), pair(tmp_path, stock)
+    caught, proven = catch_session(device, absent)
+    assert caught is device and proven is absent
+    if not absent:
+        with pytest.raises(ValueError, match="No fresh"):
+            b.record_entry(device, folder, stock, "catch", report=QUIET)
+        assert not (folder / b.STATE_NAME).exists()
 
-    first, second = Port(), Port()
-    second.in_brom = True
-    monkeypatch.setattr(b, "identify_stock", lambda ser: StockIdentity("bigme_f13", "2.2.8"))
 
-    def hammer(ser, duration):
-        if ser is first:
-            raise OSError("USB disconnected")
-        return True
-
-    monkeypatch.setattr(b, "hammer_sync", hammer)
-    events = iter([first, second])
-    device, reenumerated = b.catch_brom(
-        lambda: cast(Serial, next(events)), report=QUIET, sleep=lambda _: None
-    )
-    assert device.ser is second and reenumerated
+def test_production_console_upgrade_requires_a_ready_line():
+    identity = b"status: fw=1.2.6 model=bigme-f13 image=HOKKU_TARGET:bigme_f13; HOKKU_TRIAL:0;\r\n"
+    for state in (b"", b"status: upgrade=busy\r\n", b"status: upgrade=ready-ish\r\n"):
+        port = Port(console=identity + state + b"status: slot=1 confirm=yes\r\n")
+        with pytest.raises(ValueError, match="readiness"):
+            b.enter_from_hokku(port, report=QUIET, sleep=lambda _: None)
+        assert b"upgrade\n" not in port.tx
+    port = Port(console=identity + b"status: upgrade=ready\r\nstatus: slot=1 confirm=yes\r\n")
+    assert b.enter_from_hokku(port, report=QUIET, sleep=lambda _: None).ser is port
 
 
 def test_hokku_entry_identifies_the_f13_image_before_upgrade():
@@ -893,9 +1245,11 @@ def cli(stock, tmp_path, monkeypatch):
     folder = pair(tmp_path, stock)
     reenumerated = {"value": True}
     monkeypatch.setattr(device, "close", lambda: None, raising=False)
-    monkeypatch.setattr(
-        f13_setup, "connect", lambda port, entry, timeout: (device, reenumerated["value"])
-    )
+
+    def connect(port, entry, timeout):
+        return catch_session(device, reenumerated["value"]) if entry == "catch" else (device, False)
+
+    monkeypatch.setattr(f13_setup, "connect", connect)
     monkeypatch.setattr(f13_setup.sys.stdin, "isatty", lambda: True)
 
     def run(*args, answers=()):
@@ -960,6 +1314,43 @@ def test_cli_catch_proof_then_stage_and_activate(cli, capsys):
     assert run("rescue-selector", "--write", answers=["rescue-selector"]) == 0
     assert run("restore", "--write", answers=["restore"]) == 0
     assert device.data == run.folder.joinpath("stock1.bin").read_bytes()
+
+
+def test_cli_rehearses_full_promotion_and_activation_without_proof(stock, tmp_path, monkeypatch):
+    d, folder = installed_guarded(stock, tmp_path)
+    image = make_image(app_tail=b"production")
+    path = tmp_path / "production.img"
+    path.write_bytes(image)
+    args = [
+        "--backup",
+        str(folder),
+        "--port",
+        "p",
+        "--entry",
+        "rescue",
+        "--image",
+        str(path),
+        "--sha256",
+        sha(image),
+    ]
+    monkeypatch.setattr(d, "close", lambda: None, raising=False)
+    monkeypatch.setattr(f13_setup, "connect", lambda *args: (d, False))
+    for op in ("promote", "activate"):
+        state = b.load_state(folder, stock)
+        state["recovery"] = []
+        b._save_state(folder, state)
+        before = {p: p.read_bytes() for p in folder.iterdir()}
+        d.changes.clear()
+        assert f13_setup.main([op, *args]) == 0
+        for address in (b.MAX_IMAGE - 1, b.SLOT1_APP + 0x20000, b.STORE_END - 1):
+            d.data[address] ^= 1
+            assert f13_setup.main([op, *args]) == 1
+            d.data[address] ^= 1
+        assert not d.changes
+        assert {p: p.read_bytes() for p in folder.iterdir()} == before
+        if op == "promote":
+            prove(d, folder, stock)
+            assert transition_to(d, folder, stock, image, op)
 
 
 def test_cli_inspect_is_offline(cli, monkeypatch, capsys):

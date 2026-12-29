@@ -158,6 +158,9 @@ awk -v roots="$ROOTS" -v optional="$OPTIONAL" -v untilpairs="$UNTIL" -v okpairs=
             sub(/^[^,]*, */, "", ops); split(ops, o, " "); kind = "d"; tgt = hex(o[1])
         } else if ((mn ~ /^blx/ || mn ~ /^bx/) && ops !~ /^lr/) {
             kind = "i"
+        } else if (mn == "ldr.w" && ops ~ /^pc, *\[sp\], *#4$/) {
+            # Thumb-2 single-register pop {pc}: a normal stack return.
+            kind = ""
         } else if ((mn ~ /^ldr/ || mn ~ /^mov/) && ops ~ /^pc,/) {
             kind = "i"
         }

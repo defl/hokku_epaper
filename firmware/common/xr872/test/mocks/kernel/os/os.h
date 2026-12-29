@@ -51,7 +51,8 @@ static inline int OS_MutexIsValid(OS_Mutex_t *mutex) { return mutex->handle != O
 static inline OS_Status OS_MutexLock(OS_Mutex_t *mutex, OS_Time_t waitMS) { (void)mutex; (void)waitMS; return OS_OK; }
 static inline OS_Status OS_MutexUnlock(OS_Mutex_t *mutex) { (void)mutex; return OS_OK; }
 
-static inline void OS_MSleep(OS_Time_t msec) { (void)msec; }
+static OS_Time_t _mock_sleep_ms;
+static inline void OS_MSleep(OS_Time_t msec) { _mock_sleep_ms = msec; }
 static inline OS_Time_t OS_GetTime(void) { return _mock_os_time_s; }
 
 /* Binary semaphore: `_mock_sem_count` is the token (0/1); a wait with no token

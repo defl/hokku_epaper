@@ -364,10 +364,15 @@ jobs:
           path: firmware/huessen_epf1301
           command: bash ci-build.sh
 
+      - name: Check merged production firmware
+        id: firmware
+        run: python3 tools/release_firmware.py artifact huessen_epf1301 >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v7
         with:
           name: hokku-huessen_epf1301-firmware
-          path: firmware/release/hokku-huessen_epf1301-*.bin
+          path: ${{ steps.firmware.outputs.path }}
+          if-no-files-found: error
 
   build-firmware-seeedstudio_e1004:
     needs: [test-firmware-seeedstudio_e1004, lint-firmware-seeedstudio_e1004,
@@ -385,10 +390,15 @@ jobs:
           path: firmware/seeedstudio_e1004
           command: bash ci-build.sh
 
+      - name: Check merged production firmware
+        id: firmware
+        run: python3 tools/release_firmware.py artifact seeedstudio_e1004 >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v7
         with:
           name: hokku-seeedstudio_e1004-firmware
-          path: firmware/release/hokku-seeedstudio_e1004-*.bin
+          path: ${{ steps.firmware.outputs.path }}
+          if-no-files-found: error
 
   build-firmware-bigme_f7:
     needs: [test-firmware-bigme_f7, lint-firmware-bigme_f7,
@@ -425,10 +435,15 @@ jobs:
               XR872_SDK=/xr872_sdk CC_DIR=/usr/bin bash ci-build.sh
             '
 
+      - name: Check production firmware
+        id: firmware
+        run: python3 tools/release_firmware.py artifact bigme_f7 >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v7
         with:
           name: hokku-bigme_f7-firmware
-          path: firmware/release/hokku-bigme_f7-*.img
+          path: ${{ steps.firmware.outputs.path }}
+          if-no-files-found: error
 
   # Same XR872 SDK, SDK patches and toolchain image as the F7 (both live in
   # firmware/bigme_f7/); only the build target directory differs.
@@ -436,6 +451,8 @@ jobs:
     needs: [test-firmware-bigme_f13, lint-firmware-bigme_f13,
             test-firmware-common, lint-firmware-common]
     runs-on: ubuntu-latest
+    outputs:
+      release-image: ${{ steps.firmware.outputs.path }}
 
     steps:
       - uses: actions/checkout@v5
@@ -454,7 +471,7 @@ jobs:
       - name: Build toolchain image
         run: docker build -t hokku-bigme_f13-builder firmware/bigme_f7
 
-      # Build for review only; don't distribute an unproven board image.
+      # Keep diagnostics in release/trial/. Only the last build is a candidate.
       - name: Build F13 diagnostics and production firmware
         run: |
           for mode in serial watchdog panel network guarded production; do
@@ -466,6 +483,35 @@ jobs:
               -w /hokku_epaper/firmware/bigme_f13 \
               hokku-bigme_f13-builder bash ci-build.sh
           done
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify the production AWIH chain with the installer
+        env:
+          PYTHONPATH: python:tools
+        run: |
+          python -m pip install numpy packaging pyserial
+          python - <<'PY'
+          from hokku.screens.bigme_f13.bootstrap import validate_image
+          from release_firmware import FIRMWARE, filename, version_for
+          image = FIRMWARE / "release" / filename("bigme_f13", version_for("bigme_f13"))
+          validate_image(image.read_bytes())
+          PY
+
+      # Validate even before hardware acceptance. The selector emits no upload
+      # path until the precise version is accepted in tools/release_firmware.py.
+      - name: Check production firmware and hardware acceptance
+        id: firmware
+        run: python3 tools/release_firmware.py artifact bigme_f13 >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.firmware.outputs.path != ''
+        with:
+          name: hokku-bigme_f13-firmware
+          path: ${{ steps.firmware.outputs.path }}
+          if-no-files-found: error
 
   build-webserver-deb:
     needs: [test-webserver, lint-webserver, build-firmware-huessen_epf1301, build-firmware-seeedstudio_e1004, build-firmware-bigme_f7, build-firmware-bigme_f13]
@@ -480,30 +526,34 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential debhelper dh-python python3-setuptools pybuild-plugin-pyproject
 
-      # The "Flash a screen" feature ships every screen firmware inside the
-      # .deb. debian/install picks up firmware/release/hokku-* wildcarded, so
-      # place every build job's artifact there before building.
+      # Use the same release directory as local builds. debian/rules selects
+      # only accepted, current production images and checks their identities.
       - name: Download ESP32 firmware artifact
         uses: actions/download-artifact@v7
         with:
           name: hokku-huessen_epf1301-firmware
-          path: python/firmware/release
+          path: firmware/release
 
       - name: Download Seeed E1004 firmware artifact
         uses: actions/download-artifact@v7
         with:
           name: hokku-seeedstudio_e1004-firmware
-          path: python/firmware/release
+          path: firmware/release
 
       - name: Download Bigme F7 firmware artifact
         uses: actions/download-artifact@v7
         with:
           name: hokku-bigme_f7-firmware
-          path: python/firmware/release
+          path: firmware/release
 
-      # Default placeholder image, same reasoning as the firmware staging
-      # above: debian/install can only reference paths inside python/, not
-      # the repo root, so stage it in before building.
+      - name: Download accepted Bigme F13 production firmware
+        if: needs.build-firmware-bigme_f13.outputs.release-image != ''
+        uses: actions/download-artifact@v7
+        with:
+          name: hokku-bigme_f13-firmware
+          path: firmware/release
+
+      # debian/install references the default image inside python/.
       - name: Stage default placeholder image
         run: |
           mkdir -p python/default_image
@@ -575,21 +625,14 @@ jobs:
             fi
           done
 
-          # Every screen's firmware must ship for "Flash a screen". A missing
-          # artifact download builds green and only surfaces when someone tries
-          # to flash that model.
-          for fw in \
-            'hokku-huessen_epf1301-[^/]*\.bin' \
-            'hokku-seeedstudio_e1004-[^/]*\.bin' \
-            'hokku-bigme_f7-[^/]*\.img'; do
-            if ! grep -Eq "usr/share/hokku-server/firmware/${fw}\$" <<<"$contents"; then
-              echo "::error::.deb carries no firmware matching '$fw' — check the artifact downloads above." >&2
-              fail=1
-            fi
-          done
+          # Validate the actual installed set, not just a substring in dpkg's
+          # listing. Reject unexpected files as well as missing firmware.
+          package=$(mktemp -d)
+          dpkg-deb -x "$deb" "$package"
+          python3 tools/release_firmware.py verify "$package/usr/share/hokku-server/firmware"
 
           [ "$fail" -eq 0 ] || exit 1
-          echo "OK: no pip-only deps in Depends; hokku module, runtime data files and every screen firmware present."
+          echo "OK: no pip-only deps in Depends; hokku module, runtime data files and accepted firmware present."
 
       - name: Collect artifacts
         run: |

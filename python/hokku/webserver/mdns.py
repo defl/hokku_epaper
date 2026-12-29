@@ -12,21 +12,30 @@ from __future__ import annotations
 import logging
 import socket
 import time
-from typing import Any
+from ipaddress import ip_address
+from typing import Any, TypeGuard
 
 from zeroconf import ServiceInfo, Zeroconf
 
 logger = logging.getLogger(__name__)
 
 
-def _get_local_ip() -> str:
-    """Return the primary LAN IPv4 address without sending any packets."""
+def _get_local_ip() -> str | None:
+    """Return the primary LAN IPv4 address without sending any packets, if known."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
             return s.getsockname()[0]
     except OSError:
-        return "127.0.0.1"
+        return None
+
+
+def is_lan_address(address: str | None) -> TypeGuard[str]:
+    """Never advertise an address that would point a frame back at itself."""
+    if not address:
+        return False
+    addr = ip_address(address)
+    return not addr.is_loopback and not addr.is_unspecified
 
 
 def start_mdns(port: int, hostname: str) -> Any:
@@ -42,6 +51,9 @@ def start_mdns(port: int, hostname: str) -> Any:
     of the process).  Logs and returns ``None`` on unexpected failure.
     """
     local_ip = _get_local_ip()
+    if not is_lan_address(local_ip):
+        logger.warning("No LAN address available; skipping mDNS registration")
+        return None
     # Service instance name is unique per hostname so multiple hokku servers
     # on the same LAN don't collide during mDNS probing.
     # The A record (server=) is what drives <hostname>.local resolution.

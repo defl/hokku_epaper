@@ -189,6 +189,12 @@ static void test_full_frame(void)
     CHECK(pon && drf && pof && idr < ip && ip < id && id < io,
           "refresh: PON, DRF, POF to both controllers after the data");
     CHECK(pon && pon->len == 1, "refresh: PON carries no data");
+    CHECK(drf && drf->len == 2 && drf->bytes[1] == 1 &&
+          pof && pof->len == 2 && pof->bytes[1] == 1,
+          "refresh: DRF and POF each carry the required 01 parameter");
+    CHECK(pon && drf && pof && drf->start_us >= pon->start_us + 180000 &&
+          pof->start_us >= drf->start_us + 20000000 && sim.now_us >= pof->start_us + 100000,
+          "refresh: allow PON and 30 ms setup, then wait out DRF and shutdown");
     CHECK(sim_count_cmd(CMD_DRF) == 1, "refresh: exactly one visible refresh");
     CHECK(sim.bits_while_busy == 0, "frame: nothing clocked while BUSY was low");
     CHECK(wire_clean(), "frame: wire framing clean");
@@ -221,6 +227,19 @@ static void test_abort_mid_frame(void)
     CHECK(sim_count_cmd(CMD_DRF) == 0 && sim.power_ons == 1,
           "abort: refresh afterwards neither powers nor refreshes");
     CHECK(parked(), "abort: still parked after the refused refresh");
+}
+
+static void test_sleep_mid_frame(void)
+{
+    start();
+    CHECK(epd_begin_frame(), "sleep: transfer started");
+    send_frame(HALF + 1);
+    epd_sleep();
+    const sim_txn *right = sim_find_cmd(CMD_DTM, SIM_RIGHT, 0, NULL);
+    CHECK(right && right->len == 2 && !right->cut_by_power && wire_clean(),
+          "sleep: deselect an interrupted second half before dropping the rail");
+    CHECK(parked() && !epd_refresh() && !sim_count_cmd(CMD_DRF),
+          "sleep: partial frame cannot refresh after parking");
 }
 
 static void test_abort_idle(void)
@@ -306,8 +325,8 @@ static void test_startup_busy_timeout(void)
     uint64_t t0 = sim.now_us;
     CHECK(epd_begin_frame() == 0, "busy timeout: begin fails");
     uint64_t waited = sim.now_us - t0;
-    CHECK(waited >= 30000000U && waited <= 600000000U,
-          "busy timeout: gives up after a bounded wait of at least 30 s");
+    CHECK(waited >= 30000000U && waited <= 61000000U,
+          "busy timeout: gives up within a minute plus reset");
     CHECK(sim.nlog == 0, "busy timeout: no command clocked to a busy controller");
     CHECK(parked(), "busy timeout: parked");
     CHECK(strstr(sim.log_text, "BUSY") != NULL, "busy timeout: logged");
@@ -389,6 +408,8 @@ static void test_tsc_busy_timeout(void)
     sim.busy_cmd_ms[CMD_TSC] = SIM_FOREVER;
     CHECK(epd_begin_frame() == 0, "tsc: BUSY stuck after 0x40 fails begin");
     CHECK(!sim_find_cmd(CMD_DTM, 0, 0, NULL), "tsc: no data started");
+    CHECK(sim.now_us <= 61000000U && sim.bits_while_busy == 0,
+          "tsc: no read clocks while busy and no repeated timeout");
     CHECK(parked() && wire_clean(), "tsc: parked cleanly");
 }
 
@@ -404,6 +425,21 @@ static void test_refresh_timeouts(void)
 {
     size_t i = 0;
 
+    refresh_with_busy(CMD_DRF, 0);
+    sim.busy_until_us = SIM_FOREVER;
+    uint64_t start_us = sim.now_us;
+    CHECK(!epd_refresh() && !sim_count_cmd(CMD_PON) && !sim_count_cmd(CMD_DRF),
+          "pre-PON: stuck BUSY after data cannot start the high-voltage sequence");
+    CHECK(sim.now_us - start_us <= 61000000U && !sim.bits_while_busy && parked() && wire_clean(),
+          "pre-PON: bounded wait, no commands clocked while busy, then park");
+
+    refresh_with_busy(CMD_DRF, 0);
+    start_us = sim.now_us;
+    CHECK(!epd_refresh(), "DRF: no BUSY pulse cannot count as a successful refresh");
+    CHECK(sim.now_us - start_us >= 30000000U && sim.now_us - start_us <= 61000000U &&
+          sim_count_cmd(CMD_POF) == 1 && parked() && wire_clean(),
+          "DRF: stuck-high line neither cuts power immediately nor leaves the rail on");
+
     refresh_with_busy(CMD_PON, SIM_FOREVER);
     CHECK(epd_refresh() == 0, "PON timeout: refresh fails");
     CHECK(sim_count_cmd(CMD_DRF) == 0, "PON timeout: no visible refresh");
@@ -412,18 +448,25 @@ static void test_refresh_timeouts(void)
     CHECK(parked() && wire_clean(), "PON timeout: parked cleanly");
 
     refresh_with_busy(CMD_DRF, SIM_FOREVER);
+    start_us = sim.now_us;
     CHECK(epd_refresh() == 0, "DRF timeout: refresh fails");
     CHECK(sim_find_cmd(CMD_DRF, SIM_BOTH, 0, &i) && sim_find_cmd(CMD_POF, SIM_BOTH, i + 1, NULL),
           "DRF timeout: power-off still sent");
     CHECK(parked() && wire_clean(), "DRF timeout: parked cleanly");
+    CHECK(sim.now_us - start_us <= 121000000U && sim_count_cmd(CMD_POF) == 1,
+          "DRF timeout: even an ignored power-off cannot hold the rail indefinitely");
 
     refresh_with_busy(CMD_POF, SIM_FOREVER);
     CHECK(epd_refresh() == 0, "POF timeout: refresh reports failure");
     CHECK(parked(), "POF timeout: rail dropped and lines parked anyway");
 
     refresh_with_busy(CMD_DRF, 35000);
-    CHECK(epd_refresh() == 1, "slow DRF: a 35 s refresh is waited out");
-    CHECK(sim.bits_while_busy == 0 && parked(), "slow DRF: power-off after BUSY, then parked");
+    sim.busy_delay_ms[CMD_DRF] = 80;
+    CHECK(epd_refresh() == 1, "slow DRF: a 35 s refresh with late BUSY is waited out");
+    const sim_txn *drf = sim_find_cmd(CMD_DRF, SIM_BOTH, 0, NULL);
+    const sim_txn *pof = sim_find_cmd(CMD_POF, SIM_BOTH, 0, NULL);
+    CHECK(drf && pof && pof->start_us >= drf->start_us + 35080000 &&
+          sim.bits_while_busy == 0 && parked(), "slow DRF: power-off after BUSY, then parked");
 }
 
 static void test_pins_isolated(void)
@@ -442,6 +485,9 @@ static void test_pins_isolated(void)
                 stray = 1;
         }
     CHECK(!stray, "pins: panel driver touches only its eight port A lines");
+    CHECK(!sim.pins[GPIO_PORT_A][SIM_MISO].output_enables &&
+          !sim.pins[GPIO_PORT_A][SIM_BUSY].output_enables,
+          "pins: MISO and BUSY never driven even transiently");
     CHECK(!sim.pins[GPIO_PORT_A][GPIO_PIN_6].inits && !sim.pins[GPIO_PORT_A][GPIO_PIN_14].inits &&
           !sim.pins[GPIO_PORT_B][GPIO_PIN_2].inits,
           "pins: VBUS sense, ADC PA14 and charge status left alone");
@@ -500,6 +546,7 @@ int main(void)
     test_init_keeps_rail_off();
     test_full_frame();
     test_abort_mid_frame();
+    test_sleep_mid_frame();
     test_abort_idle();
     test_refresh_without_begin();
     test_short_frame();

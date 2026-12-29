@@ -62,19 +62,27 @@ static uint8_t read_byte(void)
     return value;
 }
 
-static int wait_ready(void)
+static int wait_ready(int require_busy)
 {
-    for (int i = 0; i < 6000; ++i) {
-        if (HAL_GPIO_ReadPin(GPIO_PORT_A, BUSY) == GPIO_PIN_HIGH)
+    /* DRF takes many seconds on the F13. A permanently high BUSY input
+     * must not report a successful refresh and cut power after just 40 ms.
+     * Use one deadline for both assertion and release. */
+    for (unsigned i = 0; i <= 6000; ++i) {
+        if (HAL_GPIO_ReadPin(GPIO_PORT_A, BUSY) == GPIO_PIN_LOW)
+            require_busy = 0;
+        else if (!require_busy)
             return 1;
-        OS_MSleep(10);
+        if (i < 6000)
+            OS_MSleep(10);
     }
-    hlog("F13: panel BUSY timeout\n");
+    hlog("F13: panel BUSY timeout (%s)\n", require_busy ? "never asserted" : "not ready");
     return 0;
 }
 
 void epd_sleep(void)
 {
+    if (streaming)
+        select_panel(NONE);
     GPIO_InitParam park = {GPIOx_Pn_F0_INPUT, GPIO_DRIVING_LEVEL_1, GPIO_PULL_DOWN};
     for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i)
         HAL_GPIO_Init(GPIO_PORT_A, lines[i], &park);
@@ -90,8 +98,6 @@ void epd_init(void)
 
 void epd_abort_frame(void)
 {
-    if (streaming)
-        select_panel(NONE);
     epd_sleep();
 }
 
@@ -155,7 +161,7 @@ int epd_begin_frame(void)
     if (streaming)
         epd_abort_frame();
     power_up();
-    if (!wait_ready())
+    if (!wait_ready(0))
         goto fail;
     OS_MSleep(20);
     for (unsigned i = 0; i < sizeof(setup) / sizeof(setup[0]); ++i) {
@@ -192,7 +198,7 @@ int epd_begin_frame(void)
     }
     select_panel(LEFT);
     send_byte(0x40);
-    if (!wait_ready())
+    if (!wait_ready(0))
         goto fail;
     uint8_t tsc0 = read_byte();
     uint8_t tsc1 = read_byte();
@@ -238,7 +244,7 @@ static int update(unsigned cmd, unsigned settle_ms)
     if (cmd != 0x04)
         send_byte(1);
     OS_MSleep(settle_ms);
-    int ok = wait_ready();
+    int ok = wait_ready(cmd == 0x12);
     select_panel(NONE);
     return ok;
 }
@@ -250,6 +256,11 @@ int epd_refresh(void)
         return 0;
     }
     select_panel(NONE);
+    streaming = 0;
+    if (!wait_ready(0)) {
+        epd_sleep();
+        return 0;
+    }
     int ok = update(0x04, 10) && update(0x12, 40);
     int powered_off = update(0x02, 15);
     epd_sleep();

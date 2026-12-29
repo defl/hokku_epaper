@@ -3,16 +3,34 @@
 
 uint32_t hokku_battery_mv(void)
 {
-    /* PA14 is the divider output. ADC_CHANNEL_VBAT measures the SoC rail. */
-    ADC_InitParam p = { .freq = 500000, .delay = 10, .mode = ADC_CONTI_CONV,
+    /* The XR872 EVB HAL muxes just PA14 for ADC4 on each poll. VBAT is
+     * the SoC rail. At <=300 kHz the ROM uses its longest acquisition
+     * window (2 us), preferable for the divider. Mode 1 is 0..2500 mV. */
+    ADC_InitParam p = { .freq = 100000, .delay = 10, .mode = ADC_CONTI_CONV,
                         .vref_mode = ADC_VREF_MODE_1 };
-    uint32_t raw = 0;
     if (HAL_ADC_Init(&p) != HAL_OK)
         return 0;
-    HAL_Status status = HAL_ADC_Conv_Polling(ADC_CHANNEL_4, &raw, 1000);
-    HAL_ADC_DeInit();
-    if (status != HAL_OK || raw > 4095U)
+
+    /* As in the SDK ADC example, discard one high and one low sample.
+     * A failed conversion invalidates the reading, not just that sample. */
+    uint32_t sum = 0, min = 4095, max = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        uint32_t raw;
+        if (HAL_ADC_Conv_Polling(ADC_CHANNEL_4, &raw, 20) != HAL_OK || raw > 4095U) {
+            HAL_ADC_DeInit();
+            return 0;
+        }
+        sum += raw;
+        if (raw < min)
+            min = raw;
+        if (raw > max)
+            max = raw;
+    }
+    if (HAL_ADC_DeInit() != HAL_OK)
         return 0;
-    /* F13 divider scale; keep mV resolution and do not clip to the F7 pack. */
-    return (raw * 295000U + 55296U) / 110592U;
+
+    /* Inferred factory scale: 2500/4096 * 118/27 mV per count.
+     * Divide the multiplier by eight exactly; the product fits uint32_t.
+     * Round only once, and don't clamp the 4.4 V pack at the F7's 4.2 V. */
+    return ((sum - min - max) * (295000U / 8U) + 55296U) / 110592U;
 }

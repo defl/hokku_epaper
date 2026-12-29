@@ -27,14 +27,15 @@ void sim_clear_log(void)
     sim.bits_while_busy = 0;
     sim.miso_contention = 0;
     sim.read_non_input = 0;
-    sim.led_both_on = 0;
     sim.reset_pulses = 0;
     sim.power_ons = 0;
     sim.log_text_len = 0;
     sim.log_text[0] = '\0';
     for (int p = 0; p < GPIO_PORT_NUM; ++p)
-        for (int n = 0; n < GPIO_PIN_NUM; ++n)
-            sim.pins[p][n].inits = sim.pins[p][n].writes = sim.pins[p][n].reads = 0;
+        for (int n = 0; n < GPIO_PIN_NUM; ++n) {
+            sim_pin *s = &sim.pins[p][n];
+            s->inits = s->writes = s->reads = s->output_enables = 0;
+        }
 }
 
 void sim_reset(void)
@@ -44,8 +45,14 @@ void sim_reset(void)
     free_txn(&sim.cur);
     memset(&sim, 0, sizeof(sim));
     sim.present[SIM_LEFT] = sim.present[SIM_RIGHT] = 1;
-    sim.status[SIM_LEFT][0] = sim.status[SIM_RIGHT][0] = 0x01;
-    sim.tsc[0] = 0x19;
+    /* Replies captured on the supervised F13 portrait trial. */
+    for (unsigned chip = SIM_LEFT; chip <= SIM_RIGHT; ++chip) {
+        sim.status[chip][0] = 0x01;
+        sim.status[chip][1] = sim.status[chip][2] = 0x05;
+    }
+    sim.tsc[0] = 0x1e;
+    sim.tsc[1] = 0x80;
+    sim.usb_release_us = SIM_FOREVER;
     sim.busy_reset_ms = 50;
     sim.busy_cmd_ms[0x04] = 150;    /* PON */
     sim.busy_cmd_ms[0x12] = 20000;  /* DRF: a Spectra 6 refresh takes many seconds */
@@ -62,12 +69,13 @@ void sim_reset(void)
 
 int sim_busy(void)
 {
-    return sim.powered && sim.now_us < sim.busy_until_us;
+    return sim.powered && sim.now_us >= sim.busy_from_us && sim.now_us < sim.busy_until_us;
 }
 
-static void start_busy(uint64_t ms)
+static void start_busy(uint64_t delay_ms, uint64_t ms)
 {
-    sim.busy_until_us = ms == SIM_FOREVER ? SIM_FOREVER : sim.now_us + ms * 1000U;
+    sim.busy_from_us = sim.now_us + delay_ms * 1000U;
+    sim.busy_until_us = ms == SIM_FOREVER ? SIM_FOREVER : sim.busy_from_us + ms * 1000U;
 }
 
 /* Reply byte idx (0 = first after the command) of controller chip, or -1. */
@@ -106,13 +114,15 @@ int sim_level(GPIO_Port port, GPIO_Pin pin)
     int level;
     if (port == GPIO_PORT_A && pin == SIM_MISO && driven_miso(&level))
         return level;
-    if (sim.ext_driven[port][pin])
+    int vbus = port == GPIO_PORT_A && pin == GPIO_PIN_6;
+    if (sim.ext_driven[port][pin] && (!vbus || sim.now_us < sim.usb_release_us))
         return sim.ext_level[port][pin];
     if (s->configured && s->cfg.pull == GPIO_PULL_UP)
         return 1;
     if (s->configured && s->cfg.pull == GPIO_PULL_DOWN)
         return 0;
-    return (port == GPIO_PORT_A && pin == SIM_MISO) ? sim.miso_float : 0;
+    /* Model the adverse case: a completely floating PA6 reads high. */
+    return (port == GPIO_PORT_A && pin == SIM_MISO) ? sim.miso_float : vbus;
 }
 
 static void push_log(sim_txn *t)
@@ -172,53 +182,64 @@ static void clock_bit(int mosi)
     if (++sim.cur_bits % 8 == 0) {
         append_byte((uint8_t)sim.shift);
         uint8_t cmd = sim.cur.bytes[0];
-        if (sim.cur.len == sim.cmd_len[cmd] && sim.busy_cmd_ms[cmd])
-            start_busy(sim.busy_cmd_ms[cmd]);
+        /* A best-effort POF on a wedged controller can be ignored. Don't
+         * make BUSY magically clear just because we saw it on the wire. */
+        if (sim.cur.len == sim.cmd_len[cmd] && sim.busy_cmd_ms[cmd] && !sim_busy())
+            start_busy(sim.busy_delay_ms[cmd], sim.busy_cmd_ms[cmd]);
     }
 }
 
-/* React to whatever level changed on port A since the last call. */
-static void update(void)
+/* Each HAL call changes only one pin. Sample MOSI at the rising edge,
+ * rather than rescanning the entire port on every bit of a 960 kB frame. */
+static void after_change(GPIO_Port port, GPIO_Pin pin)
 {
-    int lv[GPIO_PIN_NUM];
-    for (int n = 0; n < GPIO_PIN_NUM; ++n)
-        lv[n] = sim_level(GPIO_PORT_A, (GPIO_Pin)n);
-
-    if (lv[SIM_ENABLE] != sim.powered) {
-        if (lv[SIM_ENABLE]) {
-            sim.powered = 1;
-            ++sim.power_ons;
-            sim.busy_until_us = 0;
-            sim.reset_fell_us = lv[SIM_RESET] ? SIM_FOREVER : sim.now_us;
-        } else {
+    if (port != GPIO_PORT_A)
+        return;
+    if (pin == SIM_CLK) {
+        int clk = sim_level(port, pin);
+        if (sim.powered && clk && !sim.last_clk)
+            clock_bit(sim_level(port, SIM_MOSI));
+        sim.last_clk = clk;
+        return;
+    }
+    if (pin == SIM_RESET) {
+        int reset = sim_level(port, pin);
+        if (sim.powered && reset != sim.last_reset) {
+            if (!reset) {
+                sim.reset_fell_us = sim.now_us;
+            } else if (sim.reset_fell_us != SIM_FOREVER) {
+                ++sim.reset_pulses;
+                sim.last_reset_low_us = sim.now_us - sim.reset_fell_us;
+                sim.last_reset_rise_us = sim.now_us;
+                sim.reset_fell_us = SIM_FOREVER;
+                start_busy(0, sim.busy_reset_ms);
+            }
+        }
+        sim.last_reset = reset;
+        return;
+    }
+    if (pin == SIM_ENABLE) {
+        int enabled = sim_level(port, pin);
+        if (enabled == sim.powered)
+            return;
+        sim.powered = enabled;
+        sim.busy_until_us = 0;
+        if (!enabled) {
             close_txn(1);
-            sim.powered = 0;
             sim.sel = 0;
-            sim.busy_until_us = 0;
             sim.reset_fell_us = SIM_FOREVER;
+            return;
         }
-        for (int n = 0; n < GPIO_PIN_NUM; ++n)  /* levels just re-read with power */
-            lv[n] = sim_level(GPIO_PORT_A, (GPIO_Pin)n);
+        ++sim.power_ons;
+        sim.reset_fell_us = sim.last_reset ? SIM_FOREVER : sim.now_us;
+    } else if (!sim.powered || (pin != SIM_CS0 && pin != SIM_CS1)) {
+        return;
     }
 
-    if (sim.powered && lv[SIM_RESET] != sim.last_lvl[SIM_RESET]) {
-        if (!lv[SIM_RESET]) {
-            sim.reset_fell_us = sim.now_us;
-        } else if (sim.reset_fell_us != SIM_FOREVER) {
-            uint64_t low = sim.now_us - sim.reset_fell_us;
-            ++sim.reset_pulses;
-            sim.last_reset_low_us = low;
-            sim.last_reset_rise_us = sim.now_us;
-            sim.reset_fell_us = SIM_FOREVER;
-            start_busy(sim.busy_reset_ms);
-        }
-    }
-
-    unsigned sel = 0;
-    if (sim.powered)
-        sel = (lv[SIM_CS0] ? 0U : SIM_LEFT) | (lv[SIM_CS1] ? 0U : SIM_RIGHT);
+    unsigned sel = (sim_level(port, SIM_CS0) ? 0U : SIM_LEFT) |
+                   (sim_level(port, SIM_CS1) ? 0U : SIM_RIGHT);
     if (sel != sim.sel) {
-        if (lv[SIM_CLK])
+        if (sim.last_clk)
             ++sim.clk_high_at_cs_edge;
         if (!sel) {
             close_txn(0);
@@ -229,25 +250,6 @@ static void update(void)
         }
         sim.sel = sel;
     }
-
-    if (sim.powered && lv[SIM_CLK] && !sim.last_lvl[SIM_CLK])
-        clock_bit(lv[SIM_MOSI]);
-
-    memcpy(sim.last_lvl, lv, sizeof(lv));
-}
-
-static int led_on(GPIO_Port port, GPIO_Pin pin)
-{
-    const sim_pin *s = &sim.pins[port][pin];
-    return s->configured && s->cfg.mode == GPIOx_Pn_F1_OUTPUT && !s->latch;
-}
-
-static void after_change(GPIO_Port port)
-{
-    if (port == GPIO_PORT_A)
-        update();
-    if (led_on(GPIO_PORT_A, GPIO_PIN_12) && led_on(GPIO_PORT_B, GPIO_PIN_3))
-        ++sim.led_both_on;
 }
 
 /* ── HAL ─────────────────────────────────────────────────────────────── */
@@ -258,7 +260,9 @@ void HAL_GPIO_Init(GPIO_Port port, GPIO_Pin pin, const GPIO_InitParam *param)
     s->configured = 1;
     s->cfg = *param;
     ++s->inits;
-    after_change(port);
+    if (param->mode == GPIOx_Pn_F1_OUTPUT)
+        ++s->output_enables;
+    after_change(port, pin);
 }
 
 void HAL_GPIO_WritePin(GPIO_Port port, GPIO_Pin pin, GPIO_PinState state)
@@ -266,7 +270,7 @@ void HAL_GPIO_WritePin(GPIO_Port port, GPIO_Pin pin, GPIO_PinState state)
     sim_pin *s = &sim.pins[port][pin];
     s->latch = state == GPIO_PIN_HIGH;
     ++s->writes;
-    after_change(port);
+    after_change(port, pin);
 }
 
 GPIO_PinState HAL_GPIO_ReadPin(GPIO_Port port, GPIO_Pin pin)
@@ -300,6 +304,8 @@ HAL_Status HAL_ADC_Init(ADC_InitParam *param)
 {
     ++sim.adc_inits;
     sim.adc_param = *param;
+    sim.adc_index = 0;
+    sim.adc_timeout_ms = 0;
     if (sim.adc_init_result == HAL_OK)
         sim.adc_open = 1;
     return sim.adc_init_result;
@@ -309,20 +315,21 @@ HAL_Status HAL_ADC_DeInit(void)
 {
     ++sim.adc_deinits;
     sim.adc_open = 0;
-    return HAL_OK;
+    return sim.adc_deinit_result;
 }
 
 HAL_Status HAL_ADC_Conv_Polling(ADC_Channel chan, uint32_t *data, uint32_t msec)
 {
-    (void)msec;
     ++sim.adc_convs;
     sim.adc_channel = chan;
-    if (!sim.adc_open) {
-        *data = 0xdeadU;
+    sim.adc_timeout_ms += msec;
+    if (!sim.adc_open || sim.adc_index >= sizeof(sim.adc_raw) / sizeof(sim.adc_raw[0]))
         return HAL_ERROR;
-    }
-    *data = sim.adc_conv_result == HAL_OK ? sim.adc_raw : 0xdeadU;
-    return sim.adc_conv_result;
+    unsigned i = sim.adc_index++;
+    if (i == sim.adc_fail_index && sim.adc_conv_result != HAL_OK)
+        return sim.adc_conv_result;
+    *data = sim.adc_raw[i];
+    return HAL_OK;
 }
 
 void hlog(const char *fmt, ...)

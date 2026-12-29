@@ -16,8 +16,11 @@ endif()
 # shared SDK mocks (common/xr872/test/mocks). Trial variants do not link
 # the production refresh thread, network or persistent config.
 foreach(variant f13 f13_trial f13_watchdog f13_panel_guard f13_network_guard
-                trial_join trial_fetch guarded_join guarded)
-    if(variant MATCHES "^(trial_|guarded)")
+                trial_join trial_fetch guarded_join guarded provision fallback)
+    if(variant MATCHES "^(provision|fallback)$")
+        add_executable(test_${variant} test_${variant}.c)
+        target_compile_definitions(test_${variant} PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=0)
+    elseif(variant MATCHES "^(trial_|guarded)")
         add_executable(test_${variant} test_${variant}.c)
         target_compile_definitions(test_${variant} PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_NETWORK=1)
     else()
@@ -51,6 +54,8 @@ add_test(NAME trial_join COMMAND test_trial_join)
 add_test(NAME trial_fetch COMMAND test_trial_fetch)
 add_test(NAME guarded_join COMMAND test_guarded_join)
 add_test(NAME guarded COMMAND test_guarded)
+add_test(NAME provision COMMAND test_provision)
+add_test(NAME fallback COMMAND test_fallback)
 
 # The F13 panel/LED/battery driver tests (simulated board), in the same ctest run.
 add_subdirectory(../panel panel)

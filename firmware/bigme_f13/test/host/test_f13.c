@@ -9,8 +9,8 @@
  *   - level0 opens the rescue hatch first, before the flash and image init and
  *     any boot cfg write;
  *   - production: level0 writes the boot cfg only under the exact stock boot
- *     header and a cfg that reads VERIFIED for the running slot, and arms the
- *     watchdog only on a verified readback, in both slot directions; a failed
+ *     header and a cfg that reads VERIFIED for the running slot, and clears
+ *     ROM-on-reset only on a verified readback, in both slot directions; a failed
  *     flash/image init writes nothing; an image not recorded as confirmed (a
  *     USB flash) stays pending with the other slot selected until a fetch
  *     reaches the server; a panel fault blocks confirming; never reaching the
@@ -44,6 +44,7 @@
 #include "mocks/image/image.h"
 #include "mocks/image/flash.h"
 #include "mock_image.h"
+#include "frame_check.h"
 #include "mocks/driver/chip/hal_wdg.h"
 #if HOKKU_TRIAL_PANEL
 #include "mocks/console/console.h"
@@ -64,6 +65,51 @@
 #include "mocks/net/wlan/wlan.h"
 #include "mocks/common/framework/sysinfo.h"
 #include "mocks/pm/pm.h"
+#include "provision.h"
+static int _provision_error;
+int f13_provision_prepare(void) { return _provision_error; }
+int f13_provision_receive(const char *url) { return _provision_error || !*url ? -1 : 0; }
+int f13_url_valid(const char *url) { return strncmp(url, "http://", 7) == 0; }
+static int uploaded_log;
+static UINT32 HTTPClientSendRequest(HTTP_SESSION_HANDLE h, CHAR *url, VOID *body,
+                                    UINT32 len, BOOL total, UINT32 timeout, UINT32 port)
+{
+    (void)h; (void)url; (void)port;
+    uploaded_log = total && body && len && timeout;
+    return _mock_httpc_request_result;
+}
+static UINT32 HTTPClientRecvResponse(HTTP_SESSION_HANDLE h, UINT32 timeout)
+{ (void)h; (void)timeout; return HTTP_CLIENT_SUCCESS; }
+static const void *download;
+static uint32_t download_len;
+static int ota_push_start(void)
+{
+    _mock_ota_get_image_called++;
+    return _mock_ota_get_image_result;
+}
+static int ota_push_data(uint8_t *data, uint32_t n)
+{
+    (void)data; (void)n;
+    if (_mock_httpc_body_read == _mock_httpc_body_len)
+        mock_image_write(_mock_image_ota_param, 1 - _mock_image_running_seq, download, download_len);
+    return OTA_STATUS_OK;
+}
+/* The complete AWIH chain and FDCM reader have their own flash fixtures
+ * in test_fallback. Here exercise the application's handling of verdicts. */
+static int peer_denied, peer_clone;
+int f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int factory)
+{ (void)iop; (void)factory; return image_check_sections(seq) == IMAGE_VALID; }
+int f13_factory_slot(const image_ota_param_t *iop) { (void)iop; return 0; }
+int f13_peer_trusted(image_seq_t peer) { (void)peer; return !peer_denied; }
+int f13_same_application(const image_ota_param_t *iop) { (void)iop; return peer_clone; }
+static int mock_verify(ota_verify_t v, uint32_t *value)
+{
+    int rc = ota_verify_image(v, value);
+    if (rc == OTA_STATUS_OK)
+        _mock_image_cfg.seq = 1 - _mock_image_running_seq;
+    return rc;
+}
+#define ota_verify_image mock_verify
 #endif
 
 /* The XIP bias register is a variable here. */
@@ -189,7 +235,6 @@ void led_init(void) { }
 void led_park_for_sleep(void) { }
 void led_set_off(void) { }
 void led_set_red(void) { }
-void led_set_green(void) { }
 int led_usb_present(void) { return _usb_present; }
 
 uint32_t hokku_battery_mv(void) { return 3900; }
@@ -215,7 +260,7 @@ static image_ota_param_t g_iop;
 /* The loader started the image in `seq` because the cfg read VERIFIED seq. */
 static void started_from(image_seq_t seq)
 {
-    _mock_image_running_seq = seq;
+    g_iop.running_seq = _mock_image_running_seq = seq;
     _mock_image_cfg.seq = seq;
     _mock_image_cfg.state = IMAGE_STATE_VERIFIED;
 }
@@ -261,7 +306,6 @@ static void reset_boot(void)
     g_arm_result = "not attempted";
 }
 
-#if HOKKU_TRIAL
 /* Run level0; 1 when it entered the ROM download mode instead of returning. */
 static int run_level0(void)
 {
@@ -271,7 +315,6 @@ static int run_level0(void)
     }
     return 1;
 }
-#endif
 
 /* ═══ identity ═══════════════════════════════════════════════════════════ */
 
@@ -302,12 +345,19 @@ static void reset_all(void)
     _mock_httpc_body_len = 0;
     _mock_httpc_body_read = 0;
     _mock_httpc_header_count = 0;
+    _mock_httpc_byte = 0x15;
+    _mock_httpc_awih = 0;
+    _mock_httpc_end = HTTP_CLIENT_EOS;
+    _provision_error = g_console_ready = uploaded_log = 0;
+    memset(&_mock_sysinfo_state, 0, sizeof(_mock_sysinfo_state));
 
     _mock_fdcm_open_fail = 0;
     _mock_fdcm_read_size = 0;
     _mock_fdcm_write_call_count = 0;
 
     _mock_uart_avail = 0;
+    _mock_uart_fill = 0x15;
+    peer_denied = peer_clone = g_degraded = 0;
     _mock_uart_delivered = 0;
     _mock_uart_polls = 0;
     _mock_console_disable_called = 0;
@@ -380,6 +430,8 @@ static void mock_server_reply(UINT32 status, const char *header, UINT32 body_len
     g_net_up = 1;
     _mock_httpc_open_result = 0;
     _mock_httpc_status = status;
+    _mock_httpc_headers[0] = "Content-Type: application/octet-stream";
+    _mock_httpc_header_count = 1;
     _mock_http_header_present = header != NULL;
     _mock_http_header_value = header ? header : "";
     _mock_httpc_body_len = body_len;
@@ -414,10 +466,11 @@ static void test_level0_hatch_first(void)
 {
     reset_all();
     platform_init_level0();
-    CHECK(_hatch_calls == 1 && _hatch_window == HOKKU_RESCUE_WINDOW_COLD_MS,
-          "level0: the rescue hatch runs once, with the cold-boot window");
-    CHECK(_seq_hatch_after_flash == 0 && _seq_hatch_after_cfg == 0 && _seq_hatch_after_wdg == 0,
-          "level0: the hatch runs before the flash init, the cfg write and the watchdog");
+    CHECK(_hatch_calls == 1 && _hatch_window == 5000 && _seq_hatch_rom_armed,
+          "level0: five-second cold hatch with ROM-on-reset already armed");
+    CHECK(!_seq_hatch_after_flash && !_seq_hatch_after_cfg && _seq_hatch_after_wdg == 1 &&
+          _rom_cleared_after_writes == 1 && !_rom_on_reset,
+          "level0: guarded before flash; ROM flag cleared only after verified selection");
     CHECK(_seq_xip_after_hatch == 1, "level0: XIP is mapped only after the hatch");
 
     reset_all();
@@ -430,16 +483,15 @@ static void test_level0_hatch_first(void)
 /* level0 under one condition: 1 if it left the boot cfg unwritten and unarmed. */
 static int level0_leaves_cfg(void)
 {
-    platform_init_level0();
-    return !g_rollback_armed && _mock_image_set_cfg_call_count == 0 && _mock_wdg_start_called == 0 &&
-           _xip_calls == 1;
+    return run_level0() && _entered_rom && !g_rollback_armed &&
+           _mock_image_set_cfg_call_count == 0 && _mock_wdg_start_called == 1 && !_xip_calls;
 }
 
 static void test_level0_leaves_selector(void)
 {
     reset_all();
     _mock_image_ota_param = NULL;
-    CHECK(level0_leaves_cfg(), "level0: no boot header -> cfg untouched, no watchdog, XIP mapped");
+    CHECK(level0_leaves_cfg(), "level0: no boot header -> recovery before XIP");
 
     reset_all();
     g_iop.img_max_size = 0x5fc;                    /* the header's size, loader included */
@@ -465,13 +517,13 @@ static void test_level0_leaves_selector(void)
 
     reset_all();
     _mock_image_check_sections_result = IMAGE_INVALID;
-    CHECK(level0_leaves_cfg() && strstr(g_arm_result, "no valid image") != NULL,
-          "level0: invalid fallback slot -> cfg untouched, status says why");
+    CHECK(!run_level0() && !_mock_image_set_cfg_call_count && !g_rollback_armed &&
+          strstr(g_arm_result, "no valid image") && _xip_calls == 1,
+          "level0: an interrupted OTA leaves the known current slot bootable");
 
     reset_all();
     _mock_image_get_cfg_result = -1;               /* image_init fell back to seq 0 */
-    CHECK(level0_leaves_cfg() && strstr(g_arm_result, "does not read VERIFIED") != NULL,
-          "level0: an unreadable cfg -> not written (the running seq is a guess)");
+    CHECK(level0_leaves_cfg(), "level0: unreadable selector -> ROM, never guess a running slot");
 
     reset_all();
     _mock_image_running_seq = 1;                   /* cfg still reads VERIFIED slot 0 */
@@ -483,8 +535,8 @@ static void test_level0_leaves_selector(void)
 
     reset_all();
     _flash_init_result = -1;
-    CHECK(level0_leaves_cfg() && _hatch_calls == 1 && strstr(g_arm_result, "init failed") != NULL,
-          "level0: a failed flash init -> cfg untouched, hatch and XIP still run");
+    CHECK(level0_leaves_cfg() && _hatch_calls == 1,
+          "level0: failed flash init still has a hatch, never maps XIP");
 
     reset_all();
     _mock_image_init_result = -1;
@@ -495,21 +547,22 @@ static void test_level0_unverified_write_not_armed(void)
 {
     reset_all();
     _mock_image_set_cfg_result = -1;
-    platform_init_level0();
-    CHECK(!g_rollback_armed && _mock_wdg_start_called == 0 && strstr(g_arm_result, "unknown") != NULL,
-          "level0: a failed cfg write arms no watchdog and says the cfg is unknown");
+    CHECK(run_level0() && !_xip_calls && _rom_flag_at_entry, "failed write -> ROM");
 
     reset_all();
     _mock_image_set_cfg_lost = 1;                  /* write "succeeded", flash kept the old cfg */
-    platform_init_level0();
-    CHECK(!g_rollback_armed && _mock_wdg_start_called == 0 && _mock_image_set_cfg_call_count == 1,
-          "level0: a write that does not read back arms no watchdog");
+    CHECK(run_level0() && !_xip_calls && _rom_flag_at_entry && _mock_image_set_cfg_call_count == 1,
+          "level0: a write that does not read back enters ROM");
 
     reset_all();
     _mock_image_get_cfg_fail_after_set = 1;
-    platform_init_level0();
-    CHECK(!g_rollback_armed && _mock_wdg_start_called == 0 && strstr(g_arm_result, "unknown") != NULL,
-          "level0: an unreadable cfg after the write arms no watchdog, cfg unknown");
+    CHECK(run_level0() && !_xip_calls && _rom_flag_at_entry, "unreadable selector after write -> ROM");
+    reset_all();
+    _mock_wdg_init_result = HAL_ERROR;
+    CHECK(run_level0() && !_xip_calls && !_mock_wdg_start_called, "watchdog unavailable -> ROM");
+    reset_all();
+    _xip_result = -1;
+    CHECK(run_level0() && _mock_image_cfg.seq == 1, "XIP failure -> ROM with fallback selected");
 }
 
 /* ═══ confirmation policy ════════════════════════════════════════════════ */
@@ -525,6 +578,10 @@ static void test_usb_flash_is_pending_until_server(void)
 
     hokku_do_ota("2.0");
     CHECK(_mock_ota_init_called == 0, "usb: no OTA while pending (the other slot is the fallback)");
+    char trial_state[384];
+    build_frame_state(trial_state, sizeof(trial_state));
+    CHECK(strstr(trial_state, "\"ota_trial\":1") && strstr(trial_state, "\"ota\":0"),
+          "pending image reports a trial, never a confirmed upgrade");
 
     mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
     hokku_first_fetch();
@@ -532,6 +589,8 @@ static void test_usb_flash_is_pending_until_server(void)
           _epd_refresh_calls == 1,
           "usb: the first fetch reaching the server (and a shown frame) confirms: cfg -> own slot");
     CHECK(hokku_state_get()->confirmed_slot == 1, "usb: the confirmation is recorded");
+    build_frame_state(trial_state, sizeof(trial_state));
+    CHECK(!strstr(trial_state, "ota_trial"), "only the subsequent poll confirms");
 
     carry_state_to_next_boot();
     boot(0);
@@ -552,8 +611,8 @@ static void test_panel_fault_blocks_confirm(void)
     mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
     hokku_first_fetch();
     CHECK(g_ota_pending && g_rollback_armed && _mock_image_set_cfg_last.seq == 1 &&
-          hokku_state_get()->confirmed_slot == 0,
-          "confirm: server reached but the panel failed -> not confirmed, other slot stays selected");
+          hokku_state_get()->confirmed_slot == 0 && _mock_wdg_reboot_called == 1,
+          "confirm: display failed -> restart on the fallback even with USB power");
 }
 
 static void test_never_reaching_server_rolls_back(void)
@@ -567,27 +626,93 @@ static void test_never_reaching_server_rolls_back(void)
           "confirm: never reaching the server reboots into the other slot, panel parked");
 }
 
-static void test_no_fallback_runs_unprotected(void)
+static void test_no_fallback(void)
 {
     reset_all();
     _mock_image_check_sections_result = IMAGE_INVALID;
     platform_init_level0();
-    hokku_main_unused();
-    CHECK(!g_ota_pending && _mock_image_set_cfg_call_count == 0,
-          "confirm: no valid other slot -> not pending, selector never written");
+    if (!setjmp(g_rom))
+        hokku_main_unused();
+    CHECK(_entered_rom && !_mock_image_set_cfg_call_count && !g_console_ready,
+          "no trusted image and no prior confirmation: recover, never self-adopt");
 }
 
 /* ═══ OTA image selection ════════════════════════════════════════════════ */
 
-/* A confirmed image running in `running`; returns 1 if the written slot got selected. */
-static int ota_with(image_seq_t running, const void *img, uint32_t len)
+static const char production[] = "HOKKU_TARGET:bigme_f13;\0HOKKU_TRIAL:0;\0";
+
+static void confirmed_pair(image_seq_t running)
 {
     reset_all();
+    started_from(running);
     g_boot_seq = running;
-    _mock_image_running_seq = running;
-    mock_image_write(&g_iop, (image_seq_t)((running + 1) % IMAGE_SEQ_NUM), img, len);
+    uint16_t tag = hokku_build_tag();
+    hokku_state_t *st = hokku_state_get();
+    st->confirmed_slot = running + 1;
+    st->confirmed_tag[0] = tag & 255;
+    st->confirmed_tag[1] = tag >> 8;
+    mock_image_write(&g_iop, 1 - running, production, sizeof(production));
+    download = production;
+    download_len = sizeof(production);
+    mock_server_reply(200, NULL, 0xfe800 + 64 + 792);
+    _mock_httpc_awih = 1;
+}
+
+static int ota_with(image_seq_t running, const void *img, uint32_t len)
+{
+    confirmed_pair(running);
+    download = img;
+    download_len = len;
     hokku_do_ota("2.0");
     return _mock_ota_verify_image_called;
+}
+
+static void test_ota_preconditions(void)
+{
+    char fs[384];
+    confirmed_pair(0);
+    _mock_httpc_status = 302;
+    hokku_do_ota("2.0");
+    CHECK(!_mock_ota_get_image_called && !hokku_state_get()->ota_pending, "redirect never erases");
+    confirmed_pair(1);
+    _mock_httpc_end = 8;
+    hokku_do_ota("2.0");
+    CHECK(_mock_ota_get_image_called && !_mock_ota_verify_image_called && !hokku_ab_ready(),
+          "short read quarantines the inactive slot before selection");
+    peer_denied = 1;
+    platform_init_level0();
+    hokku_main_unused();
+    CHECK(g_degraded && !g_rollback_armed && !_mock_image_set_cfg_call_count &&
+          hokku_state_get()->ota_pending == 1 && !hokku_ab_ready() && g_console_ready,
+          "rollback: run confirmed slot, never select or forget pending peer");
+    peer_clone = 1;
+    g_degraded = 0;
+    platform_init_level0();
+    hokku_main_unused();
+    CHECK(!g_degraded && !hokku_state_get()->ota_pending && hokku_ab_ready(),
+          "verified identical peer restores the pair");
+    confirmed_pair(1);
+    build_frame_state(fs, sizeof(fs));
+    CHECK(strstr(fs, "\"ota\":1") && strstr(fs, "\"bat_mv\":3900"), "paired telemetry");
+    mock_image_write(&g_iop, 0, "OEM", 4);
+    build_frame_state(fs, sizeof(fs));
+    hokku_do_ota("2.0");
+    CHECK(strstr(fs, "\"ota\":0") && !_mock_ota_init_called, "never erase an OEM slot");
+    confirmed_pair(1);
+    _mock_image_cfg.seq = 0;
+    hokku_do_ota("2.0");
+    CHECK(!_mock_ota_init_called, "a changed selector blocks OTA before erase");
+    confirmed_pair(0);
+    g_iop.running_seq = 1;
+    hokku_do_ota("2.0");
+    CHECK(!_mock_ota_init_called, "SDK and executing slot must agree");
+    confirmed_pair(0);
+    _mock_fdcm_write_fail = 1;
+    hokku_do_ota("2.0");
+    CHECK(!_mock_ota_get_image_called && !_mock_ota_verify_image_called &&
+          !_mock_ota_reboot_called && !_mock_image_cfg.seq,
+          "failed pending record never selects the new image");
+    _mock_fdcm_write_fail = 0;
 }
 
 static void test_ota_selection(void)
@@ -606,8 +731,8 @@ static void test_ota_selection(void)
     CHECK(ota_with(0, old, sizeof(old)) == 0, "ota: an unmarked image is refused");
     CHECK(ota_with(0, trial, sizeof(trial)) == 0, "ota: a trial image is refused");
     CHECK(ota_with(0, no_t, sizeof(no_t)) == 0, "ota: an image without the production marker is refused");
-    CHECK(_mock_image_set_cfg_call_count == 0 && hokku_state_get()->ota_pending == 0,
-          "ota: a refused image leaves the boot cfg and the state as they were");
+    CHECK(!_mock_image_set_cfg_call_count && hokku_state_get()->ota_pending == 2 && !hokku_ab_ready(),
+          "ota: a rejected image is quarantined, never selected");
 }
 
 static void test_ota_slot_ceiling(void)
@@ -646,20 +771,65 @@ static void test_frame_short_and_long_abort(void)
     reset_all();
     mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES - 1);
     refresh_once();
-    CHECK(_epd_refresh_calls == 0 && _epd_abort_calls == 1, "frame: short body -> aborted, not refreshed");
+    CHECK(!_epd_begin_calls && !_epd_refresh_calls, "frame: declared short body never powers panel");
 
     reset_all();
     mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES + 1);
     refresh_once();
-    CHECK(_epd_refresh_calls == 0 && _epd_abort_calls == 1 &&
-          _epd_data_bytes == (long)EPD_IMAGE_BYTES,
-          "frame: long body -> aborted, never more than a frame sent to the panel");
+    CHECK(!_epd_begin_calls && !_epd_refresh_calls, "frame: oversized body never powers panel");
+
+    reset_all();
+    mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
+    _mock_httpc_end = 8;
+    refresh_once();
+    CHECK(!_epd_refresh_calls && _epd_abort_calls == 1, "timeout with stale length never refreshes");
+
+    reset_all();
+    mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
+    _mock_httpc_byte = 0x40;
+    refresh_once();
+    CHECK(!_epd_data_bytes && _epd_abort_calls == 1, "invalid ink parks panel before refresh");
 
     reset_all();
     mock_server_reply(404, "X-Sleep-Seconds: 600", 0);
     refresh_once();
     CHECK(_epd_begin_calls == 0 && _epd_abort_calls == 0 && _epd_refresh_calls == 0,
           "frame: a no-image reply never starts a frame");
+}
+
+static void test_dashboard(void)
+{
+    reset_all();
+    memset(_mock_sysinfo_state.mac_addr, 0x12, 6);
+    mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
+    _mock_httpc_headers[1] = "X-Screen-Name: Portrait on the wall near the bookshelves by the reading chair";
+    _mock_httpc_headers[2] = "X-Server-Time-Epoch: 1800000000";
+    _mock_httpc_header_count = 3;
+    refresh_once();
+    char mac[HOKKU_MAC_STR_LEN];
+    hokku_screen_mac_str(mac, sizeof(mac));
+    CHECK(!strcmp(mac, "12:12:12:12:12:12"), "stable MAC from station identity");
+    CHECK(uploaded_log && hokku_clock_now() == 1800000000 &&
+          !strcmp(hokku_config_get()->screen_name, _mock_httpc_headers[1] + 15),
+          "dashboard: log upload, server clock and maximum-width name header");
+    reset_all();
+    mock_server_reply(302, "X-Sleep-Seconds: 600", 0);
+    CHECK(refresh_once() == HOKKU_FETCH_BACKOFF && !_epd_begin_calls,
+          "redirects cannot confirm a pending image as KEEP");
+    reset_all();
+    _usb_present = 0;
+    OS_SemaphoreCreateBinary(&g_refresh_kick);
+    OS_MutexCreate(&g_ota_lock);
+    _mock_pm_enter_mode_called = 0;
+    hokku_refresh_wait(3600000);
+    CHECK(_mock_pm_enter_mode_called && _mock_wakeup_timer_sec && _epd_sleep_calls,
+          "loss of USB during awake wait arms sleep instead of keeping the radio awake");
+    CHECK(_mock_sleep_ms >= 300000, "failed suspend delays the next cold boot");
+    _mock_pm_enter_mode_called = 0;
+    _mock_wakeup_timer_result = -1;
+    hokku_hibernate(5);
+    CHECK(!_mock_pm_enter_mode_called && _mock_sleep_ms == 300000, "never suspend with no wake timer");
+    _mock_wakeup_timer_result = 0;
 }
 
 static void test_frame_begin_failure(void)
@@ -678,15 +848,26 @@ static void test_console_frame_upload(void)
     reset_all();
     OS_MutexCreate(&g_ota_lock);
     _mock_uart_avail = EPD_IMAGE_BYTES;
-    CHECK(hokku_frame_receive() == 0 && _epd_refresh_calls == 1 && _epd_abort_calls == 0,
+    CHECK(hokku_frame_receive(0xef675dcd) == 0 && _epd_refresh_calls == 1 && _epd_abort_calls == 0,
           "frame cmd: a full upload is refreshed");
     CHECK(_epd_begin_console_disabled == 0,
           "frame cmd: the panel frame begins before READY / the console handover");
 
     reset_all();
     OS_MutexCreate(&g_ota_lock);
+    _mock_uart_avail = EPD_IMAGE_BYTES;
+    CHECK(hokku_frame_receive(0) != 0 && _epd_abort_calls == 1 && !_epd_refresh_calls,
+          "frame cmd: reject corrupt upload before refresh");
+    reset_all();
+    OS_MutexCreate(&g_ota_lock);
+    _mock_uart_avail = EPD_IMAGE_BYTES;
+    _mock_uart_fill = 0x40;
+    CHECK(hokku_frame_receive(0xa50948cb) != 0 && !_mock_uart_avail && !_epd_refresh_calls,
+          "frame cmd: drain illegal ink even with matching CRC");
+    reset_all();
+    OS_MutexCreate(&g_ota_lock);
     _mock_uart_avail = FRAME_PROTO_CHUNK_BYTES + 5;
-    CHECK(hokku_frame_receive() != 0 && _epd_abort_calls == 1 && _epd_refresh_calls == 0 &&
+    CHECK(hokku_frame_receive(0) != 0 && _epd_abort_calls == 1 && _epd_refresh_calls == 0 &&
           _mock_console_enable_called == 1,
           "frame cmd: a truncated upload is aborted and the console restored");
 
@@ -694,7 +875,7 @@ static void test_console_frame_upload(void)
     OS_MutexCreate(&g_ota_lock);
     _epd_begin_result = 0;
     _mock_uart_avail = EPD_IMAGE_BYTES;
-    CHECK(hokku_frame_receive() != 0 && _mock_console_disable_called == 0 && _mock_uart_polls == 0,
+    CHECK(hokku_frame_receive(0) != 0 && _mock_console_disable_called == 0 && _mock_uart_polls == 0,
           "frame cmd: a failed begin never takes the console or reads the UART");
     CHECK(OS_MutexLock(&g_ota_lock, 0) == OS_OK, "frame cmd: the lock is released on a failed begin");
 }
@@ -910,8 +1091,10 @@ int main(void)
     test_usb_flash_is_pending_until_server();
     test_panel_fault_blocks_confirm();
     test_never_reaching_server_rolls_back();
-    test_no_fallback_runs_unprotected();
+    test_no_fallback();
     test_ota_selection();
+    test_ota_preconditions();
+    test_dashboard();
     test_ota_slot_ceiling();
     test_frame_exact_body_refreshes();
     test_frame_short_and_long_abort();

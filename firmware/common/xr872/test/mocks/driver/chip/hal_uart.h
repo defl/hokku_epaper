@@ -22,6 +22,7 @@ typedef enum { UART0_ID = 0, UART1_ID = 1 } UART_ID;
 static uint32_t _mock_uart_avail;     /* bytes the host still has to give */
 static uint32_t _mock_uart_delivered; /* bytes actually handed over */
 static int      _mock_uart_polls;     /* number of Receive_Poll calls */
+static int      _mock_uart_fill = -1;
 
 static inline int32_t HAL_UART_Receive_Poll(UART_ID uart, uint8_t *buf, int32_t size,
                                             uint32_t msec)
@@ -37,7 +38,7 @@ static inline int32_t HAL_UART_Receive_Poll(UART_ID uart, uint8_t *buf, int32_t 
 
     n = (uint32_t)size < _mock_uart_avail ? (uint32_t)size : _mock_uart_avail;
     for (i = 0; i < n; i++)
-        buf[i] = (uint8_t)(_mock_uart_delivered + i);
+        buf[i] = _mock_uart_fill < 0 ? (uint8_t)(_mock_uart_delivered + i) : (uint8_t)_mock_uart_fill;
     _mock_uart_avail -= n;
     _mock_uart_delivered += n;
     return (int32_t)n;

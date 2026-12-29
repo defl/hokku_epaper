@@ -47,7 +47,7 @@ from the [pinned XR872 SDK](https://github.com/divadiow/xr872_sdk/tree/73ca68a51
 | `181000–300000` | Erased. Slot 1 starts at `181000`; this is not a second bootloader. |
 | `300000–301000` | Factory sysinfo with a 240-byte record, not the SDK's 236-byte record. |
 | `301000–500000` | Vendor records and picture storage. The first packed picture starts at `303000`; a second bank begins at `401000`. |
-| `500000–504000` | Erased on this unit. Reserved by Hokku for its own config, two state sectors and sysinfo respectively. |
+| `500000–505000` | Erased in both original reads. Reserved for guarded credentials and migration progress, two state sectors, production sysinfo and production config respectively. |
 
 The [SDK loader](https://github.com/divadiow/xr872_sdk/blob/73ca68a513316fd0dee6a5f5c68870b3c52049d1/project/bootloader/main.c#L511-L577)
 selects a valid VERIFIED record. It tries slot 0 first for an invalid record

@@ -16,6 +16,8 @@
 // Wire exchange (all control lines are ASCII, CRLF-terminated; payload is raw):
 //
 //     host -> "frame"
+//     dev  <- "FRAME CRC32 REQUIRED"               (production F13 only)
+//     host -> "frame <8 hex digits>"               (only when requested)
 //     dev  <- "READY <total_bytes> <chunk_bytes>"
 //     host -> <chunk_bytes of raw panel data>
 //     dev  <- "K"                                  (one ACK per chunk)

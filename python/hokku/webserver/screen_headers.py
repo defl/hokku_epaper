@@ -13,8 +13,10 @@ BATTERY_MV_EMPTY = 3400
 BATTERY_MV_FULL = 4100
 
 
-def battery_percent(mv: int | float | None) -> int | None:
-    if mv is None or mv <= 0:
+def battery_percent(mv: int | float | None, model: str | None = None) -> int | None:
+    # The F13 has a 3.85 V nominal, 4.4 V limit cell. Neither rating gives
+    # a discharge curve; the legacy linear estimate would call 4.1 V full.
+    if model == "bigme_f13" or mv is None or mv <= 0:
         return None
     pct = round((mv - BATTERY_MV_EMPTY) * 100 / (BATTERY_MV_FULL - BATTERY_MV_EMPTY))
     return max(0, min(100, pct))
@@ -118,6 +120,27 @@ def parse_cal_ppm(raw) -> int | None:
     if v < -150000 or v > 150000:
         return None
     return v
+
+
+def advertises_ota(frame_state: dict | None, model: str | None = None) -> bool:
+    # F13's capability is also the A/B confirmation receipt. A trial marker,
+    # even a contradictory one, must never authorise another write.
+    if not frame_state or frame_state.get("ota") != 1:
+        return False
+    if model == "bigme_f13":
+        return type(frame_state["ota"]) is int and "ota_trial" not in frame_state
+    return True
+
+
+def reports_f13_trial(frame_state: dict | None) -> bool:
+    """Only the explicit integer pair marks an unconfirmed production boot."""
+    return (
+        frame_state is not None
+        and type(frame_state.get("ota")) is int
+        and frame_state["ota"] == 0
+        and type(frame_state.get("ota_trial")) is int
+        and frame_state["ota_trial"] == 1
+    )
 
 
 def parse_frame_state(raw: str | None) -> dict | None:

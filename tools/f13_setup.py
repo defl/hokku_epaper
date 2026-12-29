@@ -14,12 +14,20 @@ from serial.tools import list_ports
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from hokku.common.xr872.catch import open_stable
-from hokku.common.xr872.flasher import XR872Flasher
+from hokku.common.xr872.flasher import FAST_BAUD, XR872Flasher
 from hokku.common.xr872.identity import MODEL_BIGME_F13, identify_stock
-from hokku.screens.bigme_f13 import bootstrap
+from hokku.screens.bigme_f13 import bootstrap, transition
 
 CH340 = (0x1A86, 0x7523)
-WRITES = ("stage", "activate", "rescue-selector", "restore")
+TRANSITIONS = (
+    "promote",
+    "pair-slots",
+    "repair-slot",
+    "restore-factory",
+    "select-zero",
+    "select-one",
+)
+WRITES = ("stage", "activate", "rescue-selector", "restore", *TRANSITIONS)
 
 EPILOG = """\
 Each step is its own BROM session and re-identifies the unit. Write steps list
@@ -35,6 +43,15 @@ every region first and are dry runs until --write.
                re-verifies loader, stock slot 0 and slot 1, then selects slot 1
                (production and guarded images also need --production-from-stock)
 
+  promote           replace a journalled guarded image with production (stock selected)
+  pair-slots        replace the factory app with the confirmed slot 1 build; enables OTA
+  repair-slot       clone confirmed selected production into its paired peer, header last
+  restore-factory   reconstruct the factory app with verified production slot 1 selected
+  select-zero       recover a paired selector onto confirmed slot 0
+  select-one        recover onto confirmed or tested slot 1 before restoring factory slot 0
+  All need --image and --sha256. Occupied-slot writes require recovery proof.
+  Re-run the same command if a time budget stops the operation.
+
 Recovery:
   --entry rescue    catch a Hokku image's early rescue hatch during a cold boot
   rescue-selector   write the backup's factory boot selection, from any state
@@ -46,10 +63,12 @@ PROOF_TEXT = {
         "The journal records BROM entries on this unit without the Hokku image. "
         "Continue only if you can repeat that now."
     ),
-    "external-recovery-tested": (
-        "You declare a tested recovery path for this unit that does not depend on "
-        "the Hokku image. Continue only if you have used it on this unit."
+    "external-recovery-tested-twice": (
+        "You attest that you physically demonstrated recovery TWICE on this exact unit "
+        "without either application (stock or Hokku). Console upgrade, the rescue hatch, "
+        "an existing BROM session, or a plan to use external hardware are not proof."
     ),
+    "select-tested-slot1": "Proceed only with the exact tested production build or its verified clone.",
 }
 
 
@@ -57,7 +76,7 @@ def _opener(port: str):
     def open_port():
         devices = [d for d in list_ports.comports() if d.device == port]
         if not devices:
-            raise OSError(f"{port} is not present")
+            raise bootstrap.PortAbsent(f"{port} is not present")
         if len(devices) != 1 or (devices[0].vid, devices[0].pid) != CH340:
             raise ValueError("Choose the connected F13's CH340 port explicitly")
         return open_stable(port)
@@ -105,7 +124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument(
         "operation",
-        choices=("backup", "inspect", "status", "stage", "activate", "rescue-selector", "restore"),
+        choices=("backup", "inspect", "status", *WRITES),
     )
     ap.add_argument(
         "--backup", type=Path, required=True, help="private directory: backup pair and journal"
@@ -134,7 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--recovery",
         choices=("catch", "external"),
         default="catch",
-        help="stage/activate: proof of recovery (catch: recorded mask-ROM catches)",
+        help="proof of independent recovery: two recorded catches or two physical external tests",
     )
     ap.add_argument(
         "--production-from-stock",
@@ -144,12 +163,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--write", action="store_true", help="enable interactive confirmation; otherwise dry-run"
     )
+    ap.add_argument(
+        "--fast",
+        action="store_true",
+        help="use 921600 baud after BROM identification; fail closed on loss of sync",
+    )
     args = ap.parse_args(argv)
     op = args.operation
-    if op in ("stage", "activate") and (args.image is None or not args.sha256):
-        ap.error("stage and activate need --image and --sha256")
-    if args.image is not None and op not in ("inspect", "stage", "activate", "restore"):
-        ap.error("--image is only for inspect, stage, activate and restore")
+    if op in ("stage", "activate", *TRANSITIONS) and (args.image is None or not args.sha256):
+        ap.error("stage and activate need --image and --sha256; so do slot transitions")
+    if args.image is not None and op not in (
+        "inspect",
+        "stage",
+        "activate",
+        "restore",
+        *TRANSITIONS,
+    ):
+        ap.error("--image is only for inspect, stage, activate, restore and slot transitions")
     if op != "inspect" and not args.port:
         ap.error("Specify --port")
     if args.write and (op not in WRITES or not sys.stdin.isatty()):
@@ -184,22 +214,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if op in ("stage", "activate"):
             bootstrap.image_is_trial(image)
         if op == "stage" and args.write:
-            if args.recovery == "catch":
-                state = bootstrap.load_state(args.backup, stock)
-                if bootstrap.catch_count(state) < bootstrap.RECOVERY_PROOFS:
-                    raise ValueError(
-                        "Recovery not proven: demonstrate two stock-to-ROM catches first"
-                    )
-            elif not confirm("external-recovery-tested"):
+            state = bootstrap.load_state(args.backup, stock)
+            proof = bootstrap.recovery_proof(state, args.recovery)
+            if args.recovery == "external" and not confirm(proof):
                 return 1
         f, reenumerated = connect(args.port, args.entry, args.timeout)
         with f:
-            if args.entry == "catch" and reenumerated:
-                bootstrap.record_entry(f, args.backup, stock, "catch")
-            elif args.entry == "catch":
-                print("No verified stock-to-ROM transition: not recorded as recovery proof")
-            elif args.entry == "rescue":
-                bootstrap.record_entry(f, args.backup, stock, "rescue")
+            if args.fast:
+                if not f.change_baud(FAST_BAUD) or not f.sync(attempts=5, timeout_per=0.2):
+                    raise OSError("Fast serial link not verified; power cycle before reconnecting")
+                bootstrap.check_device(f)
+            if op == "status" or args.write:
+                if args.entry == "catch" and reenumerated:
+                    bootstrap.record_entry(f, args.backup, stock, "catch")
+                elif args.entry == "catch":
+                    print("No verified stock-to-ROM transition: not recorded as recovery proof")
+                elif args.entry == "rescue":
+                    bootstrap.record_entry(f, args.backup, stock, "rescue")
             if op == "status":
                 bootstrap.status(f, args.backup, stock)
             elif op == "stage":
@@ -215,8 +246,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.sha256,
                     recovery=args.recovery,
                     production_from_stock=args.production_from_stock,
+                    dry_run=not args.write,
                     confirm=confirm,
                 )
+            elif op in ("select-one", "select-zero"):
+                transition.select_slot(
+                    f,
+                    args.backup,
+                    stock,
+                    image,
+                    args.sha256,
+                    slot=int(op == "select-one"),
+                    recovery=args.recovery,
+                    dry_run=not args.write,
+                    confirm=confirm,
+                )
+            elif op in TRANSITIONS:
+                complete = transition.replace_inactive(
+                    f,
+                    args.backup,
+                    stock,
+                    image,
+                    args.sha256,
+                    operation=op,
+                    recovery=args.recovery,
+                    dry_run=not args.write,
+                    confirm=confirm,
+                    budget=args.budget,
+                )
+                if args.write and not complete:
+                    return 2
             elif op == "rescue-selector":
                 bootstrap.rescue_selector(f, args.backup, stock, confirm=confirm)
             else:

@@ -32,6 +32,7 @@ jobs:
     # the image is built and then thrown away. Confirmed on v4.0.0-alpha1.
     permissions:
       contents: write
+      actions: read
     # Image builds are long; increase timeout beyond the default 6 hours if needed.
     timeout-minutes: 90
 
@@ -68,7 +69,10 @@ jobs:
                 status: 'success',
                 per_page: 5,
               };
-              if (headSha) params.head_sha = headSha;
+              if (headSha) {
+                params.head_sha = headSha;
+                params.event = 'push';
+              }
               const { data: runs } = await github.rest.actions.listWorkflowRuns(params);
               if (!runs.workflow_runs.length) {
                 throw new Error(headSha
@@ -105,8 +109,16 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: build/
 
-      - name: Show downloaded .debs
-        run: ls -lh build/*.deb
+      # Check the downloaded package before it can be redistributed in an
+      # appliance, including when dispatch pins a different CI run.
+      - name: Check bundled production firmware
+        run: |
+          set -euo pipefail
+          package=$(mktemp -d)
+          dpkg-deb -x build/hokku-server_*.deb "$package"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--historical); fi
+          python3 tools/release_firmware.py verify "$package/usr/share/hokku-server/firmware" "${args[@]}"
 
       # ── attach the pip wheel to the release ────────────────────────────────
       # Done up front, before the 20-60 min image build, so the wheel lands on

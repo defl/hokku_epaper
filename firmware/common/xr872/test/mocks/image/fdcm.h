@@ -11,6 +11,7 @@ static uint32_t _mock_fdcm_read_size;   /* bytes "available" to hand back */
 static uint8_t  _mock_fdcm_write_buf[512];
 static uint32_t _mock_fdcm_write_size;  /* bytes actually written, recorded */
 static int      _mock_fdcm_write_call_count;
+static int      _mock_fdcm_write_fail;
 
 static inline fdcm_handle_t *fdcm_open(uint32_t flash, uint32_t addr, uint32_t size)
 {
@@ -34,6 +35,12 @@ static inline uint32_t fdcm_write(fdcm_handle_t *hdl, const void *data, uint16_t
     memcpy(_mock_fdcm_write_buf, data, n);
     _mock_fdcm_write_size = data_size;
     _mock_fdcm_write_call_count++;
+    if (_mock_fdcm_write_fail)
+        return 0;
+#if HOKKU_BIGME_F13
+    memcpy(_mock_fdcm_read_buf, data, n);
+    _mock_fdcm_read_size = n;
+#endif
     return data_size;
 }
 static inline int fdcm_erase(fdcm_handle_t *hdl) { (void)hdl; return 0; }

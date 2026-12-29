@@ -7,12 +7,14 @@ import pytest
 from hokku.webserver.screen_headers import (
     BATTERY_MV_EMPTY,
     BATTERY_MV_FULL,
+    advertises_ota,
     battery_percent,
     parse_battery_header,
     parse_cal_ppm,
     parse_frame_state,
     parse_mac_header,
     parse_screen_model,
+    reports_f13_trial,
 )
 
 # ── parse_mac_header ──────────────────────────────────────────────────────────
@@ -146,6 +148,33 @@ def test_parse_battery_header_float_string_returns_none():
 
 
 # ── parse_frame_state ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("state", "capable", "trial"),
+    [
+        (None, False, False),
+        ({"ota": 1}, True, False),
+        ({"ota": 0}, False, False),
+        ({"ota": 0, "ota_trial": 1}, False, True),
+        ({"ota": 1, "ota_trial": 1}, False, False),
+        ({"ota": 1, "ota_trial": 0}, False, False),
+        ({"ota": "1"}, False, False),
+        ({"ota": True}, False, False),
+        ({"ota": False, "ota_trial": 1}, False, False),
+        ({"ota": 0, "ota_trial": True}, False, False),
+        ({"ota": 0, "ota_trial": "1"}, False, False),
+        ({"ota_trial": 1}, False, False),
+    ],
+)
+def test_f13_capability_and_trial_are_distinct(state, capable, trial):
+    assert advertises_ota(state, "bigme_f13") is capable
+    assert reports_f13_trial(state) is trial
+
+
+def test_f13_trial_marker_does_not_disable_other_models():
+    for model in ("bigme_f7", "huessen_epf1301", "seeedstudio_e1004"):
+        assert advertises_ota({"ota": 1, "ota_trial": 1}, model)
 
 
 def test_parse_frame_state_valid_dict():

@@ -9,6 +9,7 @@
 #include "board.h"
 #include "epd.h"
 #include "fetch_outcome.h"
+#include "f13_url.h"
 #include "frame_proto.h"
 #include "hokku_version.h"
 #include "http_headers.h"
@@ -23,42 +24,9 @@ enum fetch_mode { FETCH_PROBE, FETCH_SHOW, FETCH_DAILY };
 static HTTPParameters params;
 static uint8_t chunk[1024];
 
-static int decimal(const char **p, unsigned limit, unsigned *out)
-{
-    const char *s = *p;
-    unsigned n = 0;
-    if (*s < '0' || *s > '9' || (*s == '0' && s[1] >= '0' && s[1] <= '9'))
-        return 0;
-    do {
-        n = n * 10 + (*s++ - '0');
-        if (n > limit)
-            return 0;
-    } while (*s >= '0' && *s <= '9');
-    *out = n;
-    *p = s;
-    return 1;
-}
-
-/* Canonical dotted decimal only: no DNS, octal, userinfo or URL suffixes. */
 int hokku_trial_url_valid(const char *s)
 {
-    unsigned ip[4], port;
-    if (!s || strncmp(s, "http://", 7) != 0)
-        return 0;
-    s += 7;
-    for (unsigned i = 0; i < 4; ++i) {
-        if (!decimal(&s, 255, &ip[i]) || (i < 3 && *s++ != '.'))
-            return 0;
-    }
-    if (!(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
-          (ip[0] == 192 && ip[1] == 168)))
-        return 0;
-    if (*s == ':') {
-        ++s;
-        if (!decimal(&s, 65535, &port) || !port)
-            return 0;
-    }
-    return strcmp(s, "/hokku/screen/") == 0;
+    return f13_screen_url(s, 0);
 }
 
 static int show_crc(const char **args, uint32_t *crc)
@@ -152,7 +120,7 @@ static int frame_headers(const HTTP_CLIENT *info)
     while (*s == ' ' || *s == '\t')
         ++s;
     unsigned length;
-    if (!decimal(&s, EPD_IMAGE_BYTES, &length))
+    if (!f13_decimal(&s, EPD_IMAGE_BYTES, &length))
         return 0;
     while (*s == ' ' || *s == '\t')
         ++s;

@@ -35,9 +35,11 @@ import os
 import re
 import struct
 import time
+import zlib
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from weakref import WeakSet
 
 from serial import Serial
 
@@ -46,6 +48,7 @@ from hokku.common.xr872.flasher import ERASE_TYPE_4K, XR872Flasher
 from hokku.common.xr872.identity import MODEL_BIGME_F13, identify_stock
 from hokku.common.xr872.slots import (
     BL_SIZE,
+    FDCM_ID,
     OTA_ADDR,
     OTA_SIZE,
     SEC,
@@ -58,7 +61,7 @@ from hokku.common.xr872.slots import (
 FLASH_BYTES = 8 * 1024 * 1024
 JEDEC = bytes.fromhex("0b4017")
 STORE = 0x500000
-STORE_END = 0x504000
+STORE_END = 0x505000  # guarded record, 8 KiB state, sysinfo and production config
 READ_BLOCK = 65536
 # sha256 of bin/xradio_v2/boot/xr872/boot_40M.bin in the CI-pinned SDK.
 LOADER_SHA256 = "c3eec2f7352ea1649b7be44efd88a930ac0f272da926a6e38b866094149e1f2d"
@@ -78,6 +81,8 @@ STAGED_NAME = "f13-staged.img"
 # Independent BROM entries (mask-ROM catch with a port re-enumeration) the
 # journal must hold before `activate --recovery catch`.
 RECOVERY_PROOFS = 2
+_CATCH_EVIDENCE = "stock-port-absent-rom"
+_caught: WeakSet[XR872Flasher] = WeakSet()
 DEFAULT_BUDGET = 90.0
 
 # firmware/common/all/rescue_hatch.h
@@ -329,22 +334,51 @@ def _staged_image(folder: Path, stage: dict, image: bytes | None = None) -> byte
 def record_entry(
     device: XR872Flasher, folder: Path, stock: bytes, entry: str, report: Report = print
 ) -> None:
-    """Journal a verified BROM entry. ``catch`` entries count as recovery proof."""
+    """Record a verified entry. A fresh, observed catch is consumable only once."""
     state = load_state(folder, stock)
-    _identify(device, stock, report)
+    record = {"entry": entry, "at": datetime.now(timezone.utc).isoformat()}
     if entry == "catch":
+        if device not in _caught:
+            raise ValueError("No fresh stock-to-ROM catch with observed port disappearance")
+        _caught.remove(device)
+        _identify(device, stock, report)
         _compare(
             device, SYSINFO_ADDR, stock[SYSINFO_ADDR : SYSINFO_ADDR + SEC], "Stock settings", report
         )
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    state["recovery"] = [*state["recovery"], {"entry": entry, "at": stamp}][-20:]
+        record["evidence"] = _CATCH_EVIDENCE
+    elif entry == "rescue":
+        _identify_session(device, stock, state, report)
+    else:
+        raise ValueError("Unknown entry method")
+    state["recovery"].append(record)
     _save_state(folder, state)
     count = sum(r["entry"] == entry for r in state["recovery"])
     report(f"Journal: {entry} entry #{count} recorded (flash part and loader verified)")
 
 
 def catch_count(state: dict) -> int:
-    return sum(r["entry"] == "catch" for r in state["recovery"])
+    # Older records counted any serial error as a disconnect. Keep, but don't trust them.
+    return len(
+        {
+            r["at"]
+            for r in state["recovery"]
+            if r["entry"] == "catch" and r.get("evidence") == _CATCH_EVIDENCE and r.get("at")
+        }
+    )
+
+
+def recovery_proof(state: dict, recovery: str) -> str:
+    if recovery == "external":
+        return "external-recovery-tested-twice"
+    if recovery != "catch":
+        raise ValueError("--recovery must be catch or external")
+    count = catch_count(state)
+    if count < RECOVERY_PROOFS:
+        raise ValueError(
+            f"Recovery not proven: {count} of {RECOVERY_PROOFS} recorded mask-ROM "
+            "catches (--entry catch, with an unplug/replug)"
+        )
+    return "recovery-proven"
 
 
 # ── Device primitives ────────────────────────────────────────────────────────
@@ -450,6 +484,26 @@ def _identify(device: XR872Flasher, stock: bytes, report: Report) -> bytes:
     return _read(device, OTA_ADDR, OTA_SIZE)
 
 
+def _identify_session(device: XR872Flasher, stock: bytes, state: dict, report: Report) -> bytes:
+    """Identify a paired unit even mid-repair, with no assumption about either app or selector."""
+    if not (state.get("paired") or state.get("transition")):
+        return _identify(device, stock, report)
+    return _identify_owner(device, stock, report)
+
+
+def _identify_owner(device: XR872Flasher, stock: bytes, report: Report) -> bytes:
+    check_device(device)
+    _compare(device, 0, stock[:BL_SIZE], "Factory loader", report)
+    _compare(
+        device,
+        SYSINFO_ADDR,
+        stock[SYSINFO_ADDR : SYSINFO_ADDR + SEC],
+        "Factory identity sector",
+        report,
+    )
+    return _read(device, OTA_ADDR, OTA_SIZE)
+
+
 def _verify_fallback(device: XR872Flasher, stock: bytes, report: Report) -> None:
     _compare(device, 0, stock[:BL_SIZE], "Loader", report)
     _compare(device, BL_SIZE, stock[BL_SIZE:MAX_IMAGE], "Stock slot 0", report)
@@ -467,6 +521,109 @@ def _chain(image: bytes) -> bytes:
     return chain + b"\xff" * (-len(chain) % SEC)
 
 
+def _fdcm_record(data: bytes, size: int, label: str) -> bytes:
+    """Return the latest generation, rejecting impossible bitmaps and unowned tail data."""
+    bitmap_size = (len(data) - 9) // (8 * size + 1) + 1
+    if struct.unpack_from("<IHH", data) != (FDCM_ID, bitmap_size, size):
+        raise ValueError(f"Missing production {label}")
+    bits = 8 * bitmap_size
+    bitmap = int.from_bytes(data[8 : 8 + bitmap_size], "little")
+    used = bits - bin(bitmap).count("1")
+    end = 8 + bitmap_size + size * used
+    if (
+        not used
+        or bitmap != (1 << bits) - (1 << used)
+        or end > len(data)
+        or data.count(b"\xff", end) != len(data) - end
+    ):
+        raise ValueError(f"Invalid {label} journal")
+    return data[end - size : end]
+
+
+def _runtime_record(data: bytes) -> bytes:
+    record = _fdcm_record(data, 64, "runtime state")
+    if (
+        struct.unpack_from("<II", record) != (0x48535354, 1)
+        or zlib.crc32(record[:56]) != struct.unpack_from("<I", record, 56)[0]
+        or record[52] > 2
+        or record[53] > 2
+    ):
+        raise ValueError("Invalid production confirmation record")
+    return record
+
+
+def _guard_id(data: bytes) -> str:
+    # Explicit provisioning zeros bytes 70:168 only. Bind the surviving header
+    # and original CRC at promotion; never copy credentials into the journal.
+    return hashlib.sha256(data[:70] + data[168:172]).hexdigest()
+
+
+def check_guarded_store(device: XR872Flasher) -> str:
+    """Only a CRC-valid guarded installation may carry settings through promotion."""
+    data = _read(device, STORE, STORE_END - STORE)
+    if (
+        data[:5] != b"F13J\x01"
+        or zlib.crc32(data[:168]) != struct.unpack_from("<I", data, 168)[0]
+        or data[172:SEC] != BLANK[172:]
+        or data[SEC : SEC + 4] != struct.pack("<I", 0xF13504FB)
+        or data.count(b"\xff", SEC + 4) != len(data) - SEC - 4
+    ):
+        raise ValueError("Expected the guarded installation's settings and otherwise erased store")
+    return _guard_id(data)
+
+
+def _check_production_store(device: XR872Flasher, state: dict) -> None:
+    """Reactivation only: recognize firmware-owned records without mutating them."""
+    data = _read(device, STORE, STORE_END - STORE)
+    guard = data[:SEC]
+    runtime = data[SEC : 3 * SEC]
+    sysinfo = data[3 * SEC : 4 * SEC]
+    config = data[4 * SEC :]
+    if state.get("promoted"):
+        # firmware/bigme_f13/provision.c: migration bit transitions, then
+        # optional retirement. A partially retired credential has no valid CRC.
+        marker = guard[0x100]
+        if (
+            _guard_id(guard) != state.get("guard_id")
+            or marker not in (0xFF, 0xFE, 0xFD, 0xFC, 0xF8, 0xF0)
+            or guard[172:0x100] != BLANK[172:0x100]
+            or guard[0x101:] != BLANK[0x101:]
+            or (
+                marker >= 0xFC
+                and zlib.crc32(guard[:168]) != struct.unpack_from("<I", guard, 168)[0]
+            )
+            or (marker == 0xF0 and any(guard[70:168]))
+            or (marker in (0xFC, 0xF8, 0xF0) and (config == BLANK or sysinfo == BLANK))
+        ):
+            raise ValueError("Unrecognised guarded migration or retirement")
+    elif guard != BLANK:
+        raise ValueError("Unexpected production data in the guarded sector")
+    if runtime != BLANK * 2 and not (
+        state.get("promoted") and runtime == struct.pack("<I", 0xF13504FB).ljust(2 * SEC, b"\xff")
+    ):
+        _runtime_record(runtime)
+    if sysinfo != BLANK:
+        if _fdcm_record(sysinfo, 236, "sysinfo") == BLANK[:236]:
+            raise ValueError("Incomplete production sysinfo")
+    if config != BLANK:
+        cfg = _fdcm_record(config, 256, "config")
+        if (
+            struct.unpack_from("<II", cfg) != (0x484B4347, 2)
+            or cfg[200] > 1
+            or cfg[201] > 2
+            or any(
+                b"\0" not in cfg[i:j]
+                for i, j in ((8, 136), (136, 200), (202, 218), (218, 234), (234, 250))
+            )
+        ):
+            raise ValueError("Invalid production config")
+
+
+def _require_bootstrap(state: dict) -> None:
+    if state.get("transition") or state.get("paired"):
+        raise ValueError("Finish the slot transition or reconstruct factory slot 0 first")
+
+
 def _require_slot0(kind: str) -> None:
     if kind not in ("factory", "slot0"):
         raise ValueError(
@@ -481,9 +638,16 @@ def _require_slot0(kind: str) -> None:
 def status(device: XR872Flasher, folder: Path, stock: bytes, report: Report = print) -> str:
     """Read-only summary of the live unit and the journal. Returns the selector kind."""
     state = load_state(folder, stock)
-    kind = selector_kind(_identify(device, stock, report), stock)
-    report("Flash part, loader and slot 0 header match the backup")
-    report(f"Boot selection {OTA_SIZE} B at {OTA_ADDR:#x}: {SELECTOR_TEXT[kind]}")
+    kind = selector_kind(_identify_session(device, stock, state, report), stock)
+    paired = state.get("paired") or state.get("transition")
+    if paired:
+        head0 = _read(device, BL_SIZE, SEC)
+        what = "blank" if head0 == BLANK else "occupied (image not verified)"
+        report(f"Loader and factory identity match. Slot 0 first sector: {what}")
+    else:
+        report("Flash part, loader and slot 0 header match the backup")
+    label = SELECTOR_TEXT["slot0" if paired and kind == "factory" else kind]
+    report(f"Boot selection {OTA_SIZE} B at {OTA_ADDR:#x}: {label}")
     head = _read(device, SLOT1_APP, SEC)
     stage = state["stage"]
     staged = (folder / STAGED_NAME).read_bytes() if (folder / STAGED_NAME).exists() else b""
@@ -501,6 +665,15 @@ def status(device: XR872Flasher, folder: Path, stock: bytes, report: Report = pr
     store = _read(device, STORE, STORE_END - STORE)
     used = sum(store[i : i + SEC] != BLANK for i in range(0, len(store), SEC))
     report(f"Private store {STORE_END - STORE} B at {STORE:#x}: {used} sector(s) in use")
+    if paired:
+        try:
+            record = _runtime_record(store[SEC : 3 * SEC])
+        except ValueError as exc:
+            report(f"Runtime confirmation unavailable: {exc}")
+        else:
+            report(
+                f"Runtime: confirmed slot {record[53] - 1}, pending slot {record[52] - 1} (-1: none)"
+            )
     _report_journal(state, report)
     return kind
 
@@ -518,7 +691,11 @@ def _report_journal(state: dict, report: Report) -> None:
     report(f"Journal: {catch_count(state)} recorded mask-ROM catch(es); need {RECOVERY_PROOFS}")
     if state["production"]:
         report("Journal: a production image was activated; restore may clear the private store")
-    if state["selector"] in ("writing-slot1", "writing-factory"):
+    if state.get("transition"):
+        report(f"Interrupted {state['transition']['op']}; resume only the pinned operation")
+    elif state.get("paired"):
+        report("A/B enabled: reconstruct factory slot 0 before attempting a stock return")
+    if state["selector"] in ("writing-slot0", "writing-slot1", "writing-factory"):
         report("Journal: a boot-selection write was interrupted; check the live state with status")
 
 
@@ -564,6 +741,7 @@ def stage(
     mode = _image_mode(image)
     digest = require_artifact(image, sha256)
     state = load_state(folder, stock)
+    _require_bootstrap(state)
     selector = _identify(device, stock, report)
     _require_slot0(selector_kind(selector, stock))
     chain = _chain(image)
@@ -654,6 +832,7 @@ def activate(
     *,
     recovery: str,
     production_from_stock: bool = False,
+    dry_run: bool = False,
     confirm: Confirm,
     report: Report = print,
 ) -> bool:
@@ -661,6 +840,7 @@ def activate(
     mode = _image_mode(image)
     digest = require_artifact(image, sha256)
     state = load_state(folder, stock)
+    _require_bootstrap(state)
     st = state["stage"]
     if st is None or st["image"] != digest:
         raise ValueError("This image is not the staged one: run stage first")
@@ -669,22 +849,12 @@ def activate(
             f"Staging incomplete ({len(st['done'])}/{st['sectors']} sectors): run stage again"
         )
     persistent = mode != "trial"
-    if persistent and not production_from_stock:
+    if persistent and not production_from_stock and not dry_run:
         raise ValueError(
             "Production activation from stock is a separate gate (--production-from-stock); "
             "prove a trial image first"
         )
-    if recovery == "catch":
-        if catch_count(state) < RECOVERY_PROOFS:
-            raise ValueError(
-                f"Recovery not proven: {catch_count(state)} of {RECOVERY_PROOFS} recorded mask-ROM "
-                "catches (--entry catch, with an unplug/replug)"
-            )
-        proof = "recovery-proven"
-    elif recovery == "external":
-        proof = "external-recovery-tested"
-    else:
-        raise ValueError("--recovery must be catch or external")
+    proof = None if dry_run else recovery_proof(state, recovery)
     selector = _identify(device, stock, report)
     _require_slot0(selector_kind(selector, stock))
     chain = _chain(image)
@@ -702,22 +872,36 @@ def activate(
             f"Production confirms itself and uses {STORE_END - STORE} B at {STORE:#x} "
             "for config, state and Wi-Fi."
         )
-    if not confirm(proof) or not confirm(f"activate-{mode}"):
-        return False
     _verify_fallback(device, stock, report)
     if persistent:
-        _compare(device, STORE, stock[STORE:STORE_END], "Reserved production store", report)
+        reactivating = state["production"] and state.get("activated") == digest
+        if mode == "production" and reactivating:
+            _check_production_store(device, state)
+        elif mode == "production" and state.get("promoted"):
+            if check_guarded_store(device) != state.get("guard_id"):
+                raise ValueError("Guarded settings changed since promotion")
+        else:
+            _compare(device, STORE, stock[STORE:STORE_END], "Reserved production store", report)
     bad = _scan(device, SLOT1_APP, chain, "Candidate", report)
     if bad:
-        st["done"] = sorted(set(st["done"]) - {pos // SEC for pos in bad})
-        _save_state(folder, state)
+        if not dry_run and confirm("record-staging-mismatch"):
+            st["done"] = sorted(set(st["done"]) - {pos // SEC for pos in bad})
+            _save_state(folder, state)
         raise ValueError(
             f"Slot 1 differs from the staged image at {SLOT1_APP + bad[0]:#x} ({len(bad)} sector(s)); "
             "boot selection unchanged. Run stage again"
         )
+    if proof is None:
+        _fresh_contact(device, selector)
+        report("Dry run: activation checks passed; no recovery proof recorded or writes made.")
+        return False
+    if not confirm(proof) or not confirm(f"activate-{mode}"):
+        return False
     _fresh_contact(device, selector)
     state["selector"] = "writing-slot1"
     state["production"] = state["production"] or persistent
+    if persistent:
+        state["activated"] = digest
     _save_state(folder, state)
     _replace_sector(device, OTA_ADDR, build_fdcm(1).ljust(OTA_SIZE, b"\xff"))
     state["selector"] = "slot1"
@@ -737,6 +921,7 @@ def rescue_selector(
 ) -> bool:
     """Write the backup's factory boot selection, and nothing else."""
     state = load_state(folder, stock)
+    _require_bootstrap(state)
     selector = _identify(device, stock, report)
     kind = selector_kind(selector, stock)
     report(f"Boot selection {OTA_SIZE} B at {OTA_ADDR:#x}: {SELECTOR_TEXT[kind]}")
@@ -774,6 +959,7 @@ def restore(
 ) -> bool:
     """Erase what this installer recorded writing; returns True once clean."""
     state = load_state(folder, stock)
+    _require_bootstrap(state)
     selector = _identify(device, stock, report)
     _require_slot0(selector_kind(selector, stock))
     st = state["stage"]
@@ -848,6 +1034,11 @@ def restore(
 def _finish_restore(folder: Path, state: dict) -> None:
     state["stage"] = None
     state["production"] = False
+    state.pop("promoted", None)
+    state.pop("activated", None)
+    state.pop("guard_id", None)
+    state.pop("repair", None)
+    state.pop("paired", None)
     _save_state(folder, state)
     (folder / STAGED_NAME).unlink(missing_ok=True)
 
@@ -926,6 +1117,10 @@ def catch_rescue(
     raise OSError("No rescue acknowledgement: the Hokku image did not open its hatch")
 
 
+class PortAbsent(OSError):
+    """The explicit USB device was absent from a successful port enumeration."""
+
+
 def catch_brom(
     open_port: Callable[[], Serial],
     *,
@@ -958,8 +1153,11 @@ def catch_brom(
             if ser is None:
                 try:
                     ser = open_port()
-                except OSError:
+                except PortAbsent:
                     gone = True
+                    sleep(0.02)
+                    continue
+                except OSError:
                     sleep(0.02)
                     continue
             try:
@@ -969,9 +1167,11 @@ def catch_brom(
                         check_device(device)
                         report("BROM handshake OK; F13 flash part verified")
                         ser = None
-                        return device, gone and identity is not None
+                        proven = gone and identity is not None
+                        if proven:
+                            _caught.add(device)
+                        return device, proven
             except OSError:
-                gone = True
                 _close(ser)
                 ser = None
     finally:
@@ -993,10 +1193,17 @@ def enter_from_hokku(
         rx += ser.read(256)
         if b"confirm=" in rx:
             break
-    match = re.search(rb"status: fw=(\S+) model=\S+ image=HOKKU_TARGET:([a-z0-9_]+);", rx)
-    if match is None or match.group(2) != b"bigme_f13":
+    match = re.search(
+        rb"status: fw=(\S+) model=\S+ image=HOKKU_TARGET:bigme_f13; HOKKU_TRIAL:([01]);\r?\n",
+        rx,
+    )
+    if match is None:
         raise ValueError("No Hokku F13 status reply; not sending upgrade")
-    mode = "guarded" if GUARDED in rx else ("trial" if b"HOKKU_TRIAL:1;" in rx else "production")
+    mode = "production"
+    if match.group(2) == b"1":
+        mode = "guarded" if GUARDED in rx else "trial"
+    elif re.findall(rb"(?m)^status: upgrade=([^\r\n]*)\r?\n", rx[match.end() :]) != [b"ready"]:
+        raise ValueError("No explicit production upgrade readiness; not sending upgrade")
     report(f"Hokku F13 {match.group(1).decode('ascii', 'replace')} ({mode})")
     ser.write(b"upgrade\n")
     ser.flush()
