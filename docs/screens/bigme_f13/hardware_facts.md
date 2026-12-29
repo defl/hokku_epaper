@@ -65,9 +65,10 @@ shared Huessen packer. A correct byte count is not proof of glass orientation.
 
 ## Supervised trials
 
-One F13, originally on stock 2.2.8. Inactive slot 1 only, with the original
-loader and factory slot 0 preserved. The following are observations, not
-instructions to flash a second unit.
+One F13, originally on stock 2.2.8. Firmware went into inactive slot 1,
+preserving the loader and factory slot 0. Boot selection used the existing
+journal. The guarded installation also used the first two private sectors.
+The following are observations, not instructions to flash a second unit.
 
 - **Serial 1.2.2:** the pre-XIP rescue request produced `hokku:rescue:ok`,
   ROM sync, the expected JEDEC ID and matching loader bytes. On a separate
@@ -99,5 +100,25 @@ instructions to flash a second unit.
   panel run. A dark LED alone did not indicate failure: the trial had the
   indicators disabled. Check the port and query `status`.
 
-These tests did not cover case opening, independent recovery, persistent
-Wi-Fi settings, OTA, sleep current or a production installation.
+### Guarded installation
+
+The same unit ran the `-guarded` build from `3ae11f0` (1.2.5). A fresh
+console query confirmed slot 1 running, slot 0 VERIFIED, OTA off. Private
+provisioning read back the new record. A first pair failed authentication;
+a working pair was tested in RAM, saved and verified by reconnecting.
+
+With USB attached, an initial probe and two 45-second hibernations gave
+three HTTP 200 replies with the same 960,000-byte payload and CRC32
+`9d6cc0a0`. Both subsequent boots reported timer wake and a verified stock
+selector. The two check-ins were about 57 s apart, including startup and
+network association. No panel power was requested during these checks.
+
+The owner observed the installation refresh. For that request the server
+asked for 180 s; the firmware has a 300 s floor. After USB disconnection
+the server saw the next 1.2.5 request 348 s after the previous one and
+served the same card with the normal schedule. This verifies an unplugged
+wake and request, **not** a second visually observed refresh. The unchanged
+picture alone cannot prove that. The guarded build was left installed.
+
+No case opening, app-independent recovery, OTA, sleep-current measurement
+or installation of the ordinary A/B build was part of these tests.

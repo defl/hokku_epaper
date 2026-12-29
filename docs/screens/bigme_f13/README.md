@@ -5,9 +5,10 @@ app-independent recovery route on the test unit. A valid image that hangs
 before early recovery can leave the frame unable to start either application.
 A second slot and a good backup are not sufficient to get back in.
 
-One unit has booted four temporary images, shown correctly aligned six-ink
-portrait cards over USB and Wi-Fi, and returned to stock. These were supervised bench
-operations with explicit acceptance of the pre-guard risk, **not** a successful
+One unit returned to stock after four temporary builds, then ran the guarded
+installation. It displayed correct six-ink portrait cards over USB and Wi-Fi,
+passed two timer checks and contacted the server on battery. These were
+supervised operations with explicit acceptance of the pre-guard risk, **not** a successful
 independent recovery or a field test of the public installer. See the
 [measurements](hardware_facts.md#supervised-trials).
 
