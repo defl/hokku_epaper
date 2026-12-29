@@ -10,14 +10,17 @@ set -e
 : "${CC_DIR:=/usr/bin}"
 chmod +x "$XR872_SDK/tools/mkimage" 2>/dev/null || true
 
-# Version is the build input (main.c); the release filename carries it.
-VERSION=$(grep -oP '#define\s+FIRMWARE_VERSION\s+"\K[^"]+' main.c)
+# Version is the build input (hokku_version.h); the release filename carries it.
+VERSION=$(grep -oP '#define\s+FIRMWARE_VERSION\s+"\K[^"]+' hokku_version.h)
 if [ -z "$VERSION" ]; then
-    echo "ERROR: could not read FIRMWARE_VERSION from firmware/bigme_f7/main.c"
+    echo "ERROR: could not read FIRMWARE_VERSION from firmware/bigme_f7/hokku_version.h"
     exit 1
 fi
 echo "Version: $VERSION"
 
+# Always clean first: objects live next to their sources, and the shared ones
+# (firmware/common) are also built by the F13, with other defines.
+( cd gcc && make clean XR872_SDK="$XR872_SDK" CC_DIR="$CC_DIR" )
 ( cd gcc && make image XR872_SDK="$XR872_SDK" CC_DIR="$CC_DIR" )
 
 # All variants' release binaries collect in the shared firmware/release/ dir,

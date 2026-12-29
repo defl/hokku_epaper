@@ -1,5 +1,13 @@
 /*
- * Hokku EPaper firmware for Bigme F7 (XR872AT + EK79655 7-color EPD)
+ * Hokku EPaper firmware for the XR872 screens — one application, built per
+ * screen by a thin target directory that supplies the hardware:
+ *   firmware/bigme_f7/   Bigme F7  (XR872AT + EK79655, 800x480)
+ *   firmware/bigme_f13/  Bigme F13 (XR872AT, 13.3" 1200x1600, HOKKU_BIGME_F13)
+ * Each target provides board.h (board id, default screen name, flash
+ * addresses, hokku_battery_mv), hokku_version.h (FIRMWARE_VERSION), epd.h/epd.c
+ * (panel), led.h/led.c and prj_config.h. Behaviour differences are compile-time
+ * features, listed under "Per-screen features" below; the F7 build has none of
+ * them and behaves exactly as before this file was shared.
  *
  * Flow:
  *   platform_init(); the boot cfg + watchdog handling is in "A/B try-boot
@@ -12,7 +20,17 @@
  *
  * WiFi provisioning via UART console:
  *   wifi <ssid> <password>
+ *
+ * A trial image (HOKKU_TRIAL=1, Bigme F13 only) is a different program built
+ * from this file: level0 puts the image in the other slot back in charge and
+ * verifies that by reading the boot cfg back, or enters the ROM download mode;
+ * main() then only offers `status` and `upgrade` on the console. Everything
+ * else here (network, panel, LEDs, config, state, OTA) is compiled out of it.
  */
+
+#ifndef HOKKU_TRIAL
+#define HOKKU_TRIAL             0
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +39,16 @@
 
 #include "kernel/os/os.h"
 #include "common/framework/platform_init.h"
+#include "image/image.h"
+#include "driver/chip/hal_wdg.h"
+
+#include "board.h"        /* target: board id, flash layout, battery */
+#include "hokku_version.h" /* target: FIRMWARE_VERSION */
+#include "image_marker.h"
+#include "image_target.h"
+#include "rescue.h"
+
+#if !HOKKU_TRIAL
 #include "common/framework/net_ctrl.h"
 #include "net/HTTPClient/HTTPCUsr_api.h"
 #include "net/HTTPClient/API/HTTPClient.h"
@@ -30,12 +58,9 @@
 #include "lwip/netifapi.h"
 #include "lwip/ip_addr.h"
 
-#include "image/image.h"
 #include "ota/ota.h"
 #include "console/console.h"
 #include "driver/chip/hal_uart.h"
-#include "driver/chip/hal_wdg.h"
-#include "driver/chip/hal_adc.h"
 #include "driver/chip/hal_wakeup.h"
 #include "net/wlan/wlan.h"
 #include "common/framework/sysinfo.h"
@@ -66,12 +91,76 @@
 #include "http_util.h"
 #include "pm.h"
 #include "state.h"
+#endif /* !HOKKU_TRIAL */
 
-#define SCREEN_NAME             "bigme-f7"
-#define SCREEN_MODEL            "bigme_f7"
-#define FIRMWARE_VERSION        "1.2.17"
+/*
+ * Per-screen features (compile time). HOKKU_BIGME_F13 is set by the F13 build
+ * (firmware/bigme_f13/gcc/Makefile, and its host tests):
+ *   HOKKU_PANEL_FRAME_API  the panel driver has epd_begin_frame/epd_abort_frame/
+ *                          epd_sleep and an epd_refresh that reports failure;
+ *                          the F7 keeps its original epd_send_cmd(0x10) calls.
+ *   HOKKU_REQUIRE_MARKER   an OTA image must carry this screen's target marker
+ *                          and the production marker (else any marked foreign
+ *                          or trial image is still refused, unmarked passes).
+ *   HOKKU_CONFIRM_BY_TAG   an image confirms itself only once it is recorded as
+ *                          confirmed (state.h confirmed_*): a USB-flashed image
+ *                          stays pending like an OTA'd one until a fetch
+ *                          reaches the server. The F7 confirms a USB-flashed
+ *                          image at the boot milestone.
+ *   HOKKU_RESCUE_HATCH     platform_init_level0 opens the early UART rescue
+ *                          hatch first, before the flash and image init, then
+ *                          checks their results, the exact boot header and
+ *                          the boot cfg before writing it and reads it back
+ *                          after (production: arms only on a verified
+ *                          readback; trial: see below).
+ *   HOKKU_TRIAL            (F13 only, `HOKKU_TRIAL=1` build) a serial-only
+ *                          trial: level0 arms ROM-on-reset and a watchdog
+ *                          before anything else, requires that slot 1 was
+ *                          started by a VERIFIED boot cfg, points the boot cfg
+ *                          at slot 0, reads it back and only then disarms
+ *                          ROM-on-reset; any failure enters the ROM download
+ *                          mode. After that it writes NOTHING to flash and
+ *                          starts no network, panel, LED, config, state or
+ *                          OTA code: main() offers `status` and `upgrade`.
+ */
+#if HOKKU_BIGME_F13
+#define HOKKU_PANEL_FRAME_API   1
+#define HOKKU_REQUIRE_MARKER    1
+#define HOKKU_CONFIRM_BY_TAG    1
+#define HOKKU_RESCUE_HATCH      1
+#else
+#define HOKKU_PANEL_FRAME_API   0
+#define HOKKU_REQUIRE_MARKER    0
+#define HOKKU_CONFIRM_BY_TAG    0
+#define HOKKU_RESCUE_HATCH      0
+#endif
+#if HOKKU_TRIAL && !HOKKU_BIGME_F13
+#error "trial builds exist for the Bigme F13 only"
+#endif
 
+#define SCREEN_NAME             HOKKU_SCREEN_NAME
+#define SCREEN_MODEL            HOKKU_BOARD_ID
+
+/*
+ * Image identity (common/all/image_marker.h): which screen this image is for,
+ * and whether it is a trial build. Plain const data in this (SRAM-loaded app)
+ * object, so they land in the app section of the image, never in the
+ * bootloader or XIP; ci-build checks that in the built image. Printed at boot,
+ * which also keeps the linker from dropping them.
+ */
+const char hokku_target_marker[] = HOKKU_MARKER_TARGET(HOKKU_BOARD_ID);
+const char hokku_trial_marker[]  = HOKKU_MARKER_TRIAL(HOKKU_TRIAL);
+
+#if !HOKKU_TRIAL   /* the production application, up to the A/B boot code */
+/* The SDK HTTP client applies this per operation (connect, headers, each
+ * HTTPC_read), not to the whole transfer, so it bounds silence. The F13 gets
+ * more room for the wait before the first byte while the server renders a
+ * frame five times the F7's. */
+#if HOKKU_BIGME_F13
+#define HTTP_TIMEOUT_S          120
+#else
 #define HTTP_TIMEOUT_S          90       /* covers 192KB DL + EPD streaming time */
+#endif
 
 /* How long a fetch waits for the network before it counts as "WiFi connect
  * failed". Covers WLAN bring-up after a boot, association and DHCP. */
@@ -147,44 +236,7 @@ static void hokku_capture_wake(void)
     }
 }
 
-/*
- * Battery read on ADC channel 4 (pin PA14) — the pack-sense line the OEM firmware
- * uses (NOT ADC_CHANNEL_VBAT, which reads the SoC's regulated internal rail and was
- * the source of the bogus steady ~2.58 V). Returns mV, or 0 if the ADC failed; the
- * shared frame-state builder drops an implausible reading, like on every board.
- * Channel + scaling confirmed by disassembling the OEM firmware.
- * HAL_ADC_Conv_Polling auto-configures the PA14->CH4 pinmux.
- */
-static int g_adc_ready = 0;
-uint32_t hokku_battery_mv(void)          /* also used by the `cfg show` diagnostics */
-{
-    uint32_t data = 0, mv;
-
-    if (!g_adc_ready) {
-        ADC_InitParam p;
-        memset(&p, 0, sizeof(p));
-        p.freq  = 1000000;
-        p.delay = 10;
-        p.mode  = ADC_CONTI_CONV;
-#if (__CONFIG_CHIP_ARCH_VER == 2)
-        p.vref_mode = ADC_VREF_MODE_1;
-#endif
-        if (HAL_ADC_Init(&p) != HAL_OK)
-            return 0;
-        g_adc_ready = 1;
-    }
-    if (HAL_ADC_Conv_Polling(ADC_CHANNEL_4, &data, 1000) != HAL_OK)   /* PA14 pack sense, NOT VBAT */
-        return 0;
-    /* OEM battery scaling (reverse-engineered from the OEM boot partition's
-     * adc_voltage_get @VMA 0x20122c): a ratio-1 external channel (2500 mV ref,
-     * 12-bit) behind a ~4.37:1 divider on PA14, compiled as
-     * (raw*295000/1105920)*10 (= raw * 2.6674). No u32 overflow (4095*295000 <
-     * 2^32). Clamp to the 4.2 V charge limit exactly like the OEM. */
-    mv = (data * 295000U / 1105920U) * 10U;
-    if (mv > 4200U)
-        mv = 4200U;
-    return mv;
-}
+/* hokku_battery_mv() (board.h) is the target's: firmware/<screen>/board.c. */
 
 static int hokku_should_sleep(void);
 
@@ -238,6 +290,7 @@ static void hokku_screen_mac_str(char *out, size_t len)
     }
     hokku_mac_format(si->mac_addr, out, len);
 }
+#endif /* !HOKKU_TRIAL */
 
 /*
  * A/B try-boot rollback state.
@@ -252,7 +305,10 @@ static void hokku_screen_mac_str(char *out, size_t len)
  * reset — power-on, watchdog, HAL_WDG_Reboot, and every hibernation wake, which
  * on this SoC is a full reboot through the bootloader. Each boot:
  *   level0  cfg -> the other slot, watchdog (16 s, the hardware max) started.
- *           Skipped when the other slot fails image_check_sections().
+ *           Skipped when the other slot fails image_check_sections(); on the
+ *           F13 also unless the boot header is the exact stock one and the
+ *           cfg reads VERIFIED for this slot, and the watchdog starts only
+ *           once the cfg reads back as the other slot.
  *   main()  boot milestone (XIP, SDK init, console up): watchdog stopped
  *           (hokku_rollback_boot_ok). A normally booted image points the cfg
  *           back at itself here (hokku_rollback_commit): it is confirmed.
@@ -273,17 +329,33 @@ static void hokku_screen_mac_str(char *out, size_t len)
  * minutes (WiFi, a 90 s HTTP timeout, a 30 s panel refresh), far past its 16 s.
  * A hang after the milestone therefore waits for a power cycle, which then boots
  * the previous slot (the ESP32 boards behave the same: their task watchdog does
- * not reset either). An image flashed over USB carries no marker and confirms at
- * the milestone, as before.
+ * not reset either). On the F7 an image flashed over USB carries no marker and
+ * confirms at the milestone, as before. On screens with HOKKU_CONFIRM_BY_TAG
+ * (the F13) only an image already recorded as confirmed in its slot does; any
+ * other image (a USB flash included) is pending exactly like an OTA'd one. A
+ * trial image (HOKKU_TRIAL) is never confirmed: it runs from slot 1 only,
+ * level0's verified write of slot 0 into the cfg is the only flash write it
+ * makes, and level0 enters the ROM download mode rather than continue without
+ * that readback ("Trial image" below).
  *
- * On our target unit the candidate lives in slot 0 and the live OEM
+ * On the Bigme F7 target unit the candidate lives in slot 0 and the live OEM
  * firmware in slot 1, so g_boot_seq==0 and the rollback target is seq 1. The logic
  * is unit-agnostic: the good slot is always (g_boot_seq + 1) % IMAGE_SEQ_NUM.
  */
 static image_seq_t g_boot_seq;
 static int         g_rollback_armed = 0;
+#if !HOKKU_TRIAL
 /* This boot runs an OTA'd image that has not reached the server yet. */
 static int         g_ota_pending = 0;
+#endif
+#if HOKKU_RESCUE_HATCH
+/* What level0 found and did about the fallback slot, in words, for the boot
+ * log and `status`: what the boot cfg read back, never what it should hold. */
+static const char *g_arm_result = "not attempted";
+#define HOKKU_ARM_RESULT(s)     (g_arm_result = (s))
+#else
+#define HOKKU_ARM_RESULT(s)     ((void)0)
+#endif
 
 /*
  * Phase B0 — brick-safe watchdog-semantics bench test.
@@ -316,6 +388,7 @@ static int         g_ota_pending = 0;
 static uint32_t g_b0_rst_src, g_b0_boot_flag, g_b0_boot_arg, g_b0_wdg_cfg;
 #endif
 
+#if !HOKKU_TRIAL   /* OTA, panel frames, fetches, confirmation, refresh thread, net events */
 /*
  * Derive the firmware.bin URL from the configured screen server_url, e.g.
  *   "http://host:port/hokku/screen/" -> "http://host:port/hokku/firmware.bin?model=bigme_f7"
@@ -326,8 +399,10 @@ static uint32_t g_b0_rst_src, g_b0_boot_flag, g_b0_boot_arg, g_b0_wdg_cfg;
  * inline (anchor on /hokku/, raw fallback). */
 static void hokku_build_firmware_url(char *out, size_t outsz)
 {
-    firmware_url_build(out, outsz, hokku_config_get()->server_url,
-                       "firmware.bin?model=" SCREEN_MODEL);
+    char path[64];
+
+    snprintf(path, sizeof(path), "firmware.bin?model=%s", SCREEN_MODEL);
+    firmware_url_build(out, outsz, hokku_config_get()->server_url, path);
 }
 
 /* Message text buffer. File scope rather than on the stack: the refresh thread
@@ -368,8 +443,8 @@ static void hokku_do_ota(const char *server_ver)
     hokku_state_t *st = hokku_state_get();
     const image_ota_param_t *iop = image_get_ota_param();
     image_seq_t upd = (image_seq_t)((image_get_running_seq() + 1) % IMAGE_SEQ_NUM);
-    uint32_t wr_start = iop ? iop->addr[upd] : 0;
-    uint32_t wr_end   = iop ? wr_start + IMAGE_AREA_SIZE(iop->img_max_size) : 0;
+    uint32_t wr_start = 0, wr_end = 0;
+    hokku_marker_verdict_t verdict = HOKKU_MARKER_MISSING;
 
     if (g_ota_pending) {
         hlog("hokku: OTA refused — this image is not confirmed yet (slot %d is its rollback)\n",
@@ -384,8 +459,14 @@ static void hokku_do_ota(const char *server_ver)
      * rejects an address BELOW the bootloader (would erase the bootloader) or one
      * whose end runs into the sysinfo/config partition at 0x300000 — e.g. a
      * mis-provisioned header (ota_addr=0xFFFFFFFF) that wraps addr[1] to ~0x7FFF.
-     * Cheap insurance; a no-op on the confirmed unit in either direction. */
-    if (!iop || wr_start < iop->bl_size || wr_end > 0x300000U || wr_end <= wr_start) {
+     * Cheap insurance; a no-op on the confirmed unit in either direction. The
+     * ceiling is the absolute HOKKU_SLOT_CEILING, never a board's sysinfo
+     * address (image_target.h). */
+    if (hokku_slot_window(iop, upd, &wr_start, &wr_end) != 0) {
+        if (iop) {
+            wr_start = iop->addr[upd];
+            wr_end = wr_start + IMAGE_AREA_SIZE(iop->img_max_size);
+        }
         hlog("hokku: OTA refused — update slot 0x%x..0x%x outside safe window\n",
              (unsigned)wr_start, (unsigned)wr_end);
         return;
@@ -403,6 +484,22 @@ static void hokku_do_ota(const char *server_ver)
     if (ota_get_image(OTA_PROTOCOL_HTTP, url) != OTA_STATUS_OK) {
         hlog("hokku: OTA download/write failed (slot unchanged)\n");
         hokku_ota_show_failed("download");
+        return;
+    }
+    /* Is the written image for this screen? Checked before anything selects
+     * it: the image identity markers in its app section (image_marker.h). A
+     * marked image for another screen or a trial image is always refused; on
+     * screens with HOKKU_REQUIRE_MARKER an unmarked one is too. The boot cfg
+     * still names this image, so a refusal leaves the unit as it was. */
+    if (hokku_image_check_target(iop, upd, SCREEN_MODEL, HOKKU_REQUIRE_MARKER, &verdict) != 0) {
+        hlog("hokku: OTA refused — no readable app section in slot %d\n", (int)upd);
+        hokku_ota_show_failed("check");
+        return;
+    }
+    if (verdict != HOKKU_MARKER_OK) {
+        hlog("hokku: OTA refused — image in slot %d is not a %s image (%s)\n", (int)upd,
+             SCREEN_MODEL, hokku_marker_verdict_str(verdict));
+        hokku_ota_show_failed("check");
         return;
     }
     /* Mark the new slot "not confirmed" BEFORE the cfg flips to it: from the
@@ -450,7 +547,7 @@ void hokku_ota_manual(void)
  *
  * The device stays a dumb pipe: the host decides what to send, so new test
  * images never need a rebuild. See firmware/common/all/frame_proto.h for the
- * wire exchange and tools/f7_send_frame.py for the host side.
+ * wire exchange and tools/send_frame.py for the host side.
  *
  * Console recovery is the load-bearing property here. Taking the UART means
  * detaching the console's RX callback, so EVERY exit path must put it back or
@@ -465,6 +562,64 @@ void hokku_ota_manual(void)
  */
 static uint8_t g_frame_buf[FRAME_PROTO_CHUNK_BYTES];
 
+/*
+ * One panel frame upload: begin, EPD_IMAGE_BYTES x epd_send_data(), then
+ * exactly one of show (refresh) or abort. Every path that streams a picture
+ * (an HTTP body, `frame`) goes through these, so the F13's panel is powered
+ * down on every way out. On the F7 (no HOKKU_PANEL_FRAME_API) they are the
+ * original calls: 0x10 to start, epd_refresh() to show, and an aborted
+ * upload simply leaves the controller mid-DTM until the next 0x10.
+ */
+static int g_frame_open;    /* a frame was begun and is neither shown nor aborted */
+static int g_panel_fault;   /* a panel operation failed this boot */
+/* How the last frame ended, for the `status` console command. */
+static const char *g_frame_last = "none";
+
+static int hokku_frame_begin(void)
+{
+#if HOKKU_PANEL_FRAME_API
+    if (!epd_begin_frame()) {
+        g_panel_fault = 1;
+        g_frame_last = "begin failed";
+        hlog("hokku: panel did not start a frame\n");
+        return 0;
+    }
+#else
+    epd_send_cmd(0x10);                     /* DTM: data start transmission */
+#endif
+    g_frame_open = 1;
+    return 1;
+}
+
+static void hokku_frame_abort(void)
+{
+#if HOKKU_PANEL_FRAME_API
+    if (g_frame_open)
+        epd_abort_frame();                  /* parks the panel */
+#endif
+    if (g_frame_open)
+        g_frame_last = "aborted";
+    g_frame_open = 0;
+}
+
+/* Refresh the panel with the frame just streamed. 1 on success. */
+static int hokku_frame_show(void)
+{
+    g_frame_open = 0;
+#if HOKKU_PANEL_FRAME_API
+    if (!epd_refresh()) {                   /* parks the panel either way */
+        g_panel_fault = 1;
+        g_frame_last = "refresh failed";
+        hlog("hokku: panel refresh FAILED\n");
+        return 0;
+    }
+#else
+    epd_refresh();
+#endif
+    g_frame_last = "shown";
+    return 1;
+}
+
 int hokku_frame_receive(void)
 {
     UART_ID  uart;
@@ -478,14 +633,19 @@ int hokku_frame_receive(void)
         return -1;
     }
 
+    /* Start the frame before READY: the host streams as soon as it sees it,
+     * and the F13 panel takes a while to power up. */
+    if (!hokku_frame_begin()) {
+        OS_MutexUnlock(&g_ota_lock);
+        return -1;
+    }
+
     uart = console_get_uart_id();
     printf("%s %u %u\r\n", FRAME_PROTO_READY,
            (unsigned)EPD_IMAGE_BYTES, (unsigned)FRAME_PROTO_CHUNK_BYTES);
 
     /* From here the console does not own the UART. Do not return early. */
     console_disable();
-
-    epd_send_cmd(0x10);                     /* DTM: data start transmission */
 
     while (received < EPD_IMAGE_BYTES) {
         uint32_t want = frame_proto_chunk_size(EPD_IMAGE_BYTES,
@@ -501,7 +661,7 @@ int hokku_frame_receive(void)
         }
         crc = frame_proto_crc32(crc, g_frame_buf, want);
         for (i = 0; i < want; i++)
-            epd_send_data(g_frame_buf[i]);
+            epd_send_data(g_frame_buf[i]);   /* the frame begun above */
         received += want;
         console_write(&ack, 1);             /* flow control: host may send more */
     }
@@ -509,9 +669,10 @@ int hokku_frame_receive(void)
     console_enable();                       /* single restore point */
 
     if (!ok) {
-        /* The panel is left mid-DTM; a later `frame` re-issues 0x10 and starts
-         * over. Deliberately NOT refreshing — showing a half-received picture
-         * during colour measurement is worse than showing nothing. */
+        /* Deliberately NOT refreshing — showing a half-received picture
+         * during colour measurement is worse than showing nothing. A later
+         * `frame` starts over. */
+        hokku_frame_abort();
         hlog("hokku: frame ABORTED at %u/%u bytes — not refreshing\n",
              (unsigned)received, (unsigned)EPD_IMAGE_BYTES);
         OS_MutexUnlock(&g_ota_lock);
@@ -521,11 +682,14 @@ int hokku_frame_receive(void)
     printf("%s %08x\r\n", FRAME_PROTO_DONE, (unsigned)crc);
     hlog("hokku: frame received (%u B, crc %08x) — refreshing\n",
          (unsigned)received, (unsigned)crc);
-    epd_refresh();                          /* ~30 s */
-    printf("%s\r\n", FRAME_PROTO_REFRESHED);
+    ok = hokku_frame_show();                /* ~30 s */
+    // cppcheck-suppress knownConditionTrueFalse ; always 1 on the F7 (no refresh status)
+    if (ok)
+        printf("%s\r\n", FRAME_PROTO_REFRESHED);
 
     OS_MutexUnlock(&g_ota_lock);
-    return 0;
+    // cppcheck-suppress knownConditionTrueFalse ; always 1 on the F7 (no refresh status)
+    return ok ? 0 : -1;
 }
 
 /*
@@ -650,8 +814,12 @@ static void do_refresh(hokku_fetch_result_t *res)
 
     /* Stream the body into the EPD frame memory. Read until the stream ends so
      * an over-long body is seen (hokku_image_size_ok wants it exact); stop as
-     * soon as it is past the panel size. */
-    epd_send_cmd(0x10);  /* DTM: data start transmission */
+     * soon as it is past the panel size. refresh_once() then shows the frame
+     * or aborts it; a body of the wrong size is aborted right here. */
+    if (!hokku_frame_begin()) {
+        HTTPC_close(&params);
+        return;                                 /* image_ok stays false */
+    }
     do {
         UINT32 n = 0;
         ret = HTTPC_read(&params, buf, (UINT32)sizeof(buf), &n);
@@ -663,9 +831,11 @@ static void do_refresh(hokku_fetch_result_t *res)
     HTTPC_close(&params);
 
     res->image_ok = hokku_image_size_ok(received, EPD_IMAGE_BYTES);
-    if (!res->image_ok)
+    if (!res->image_ok) {
         hlog("hokku: image size %u, expected %u\n",
              (unsigned)received, (unsigned)EPD_IMAGE_BYTES);
+        hokku_frame_abort();
+    }
 }
 
 /* Wait up to timeout_s for the network to be up. */
@@ -711,11 +881,13 @@ static hokku_fetch_action_t refresh_once(void)
 
     if (o.action == HOKKU_FETCH_DISPLAY) {
         hlog("hokku: image received, refreshing display...\n");
-        epd_refresh();  /* ~30 s */
-        hlog("hokku: refresh done\n");
-    } else if (hokku_msg_fetch_error(g_msg, sizeof(g_msg), &res, &o,
-                                     hokku_config_get()->server_url, HOKKU_RETRY_HINT)) {
-        hokku_show(g_msg);
+        if (hokku_frame_show())   /* ~30 s */
+            hlog("hokku: refresh done\n");
+    } else {
+        hokku_frame_abort();      /* a streamed frame the decision does not show */
+        if (hokku_msg_fetch_error(g_msg, sizeof(g_msg), &res, &o,
+                                  hokku_config_get()->server_url, HOKKU_RETRY_HINT))
+            hokku_show(g_msg);
     }
     return o.action;
 }
@@ -724,11 +896,45 @@ static hokku_fetch_action_t refresh_once(void)
 
 void hokku_rollback_commit(void);
 
+#if HOKKU_CONFIRM_BY_TAG
+/*
+ * The identity of this exact image for the confirmed record (state.h): a
+ * 16-bit hash of its version and build stamp. Two builds share it with odds of
+ * 1 in 65536, and then the newer one merely confirms at the boot milestone,
+ * still under the rollback watchdog, as every F7 image does.
+ */
+static uint16_t hokku_build_tag(void)
+{
+    const char *ts = HOKKU_BUILD_TS;
+    uint32_t c = frame_proto_crc32(0, (const uint8_t *)FIRMWARE_VERSION,
+                                   (uint32_t)(sizeof(FIRMWARE_VERSION) - 1));
+    c = frame_proto_crc32(c, (const uint8_t *)ts, (uint32_t)strlen(ts));
+    return (uint16_t)(c ^ (c >> 16));
+}
+
+/* Is the image running from g_boot_seq recorded as confirmed? */
+static int hokku_confirmed_here(const hokku_state_t *st)
+{
+    uint16_t tag = hokku_build_tag();
+    return st->confirmed_slot == (uint8_t)(g_boot_seq + 1) &&
+           st->confirmed_tag[0] == (uint8_t)(tag & 0xFF) &&
+           st->confirmed_tag[1] == (uint8_t)(tag >> 8);
+}
+#endif
+
 /* Keep this image: point the boot cfg at our own slot and drop the marker. */
 static void hokku_ota_confirm(void)
 {
     hokku_state_t *st = hokku_state_get();
 
+#if HOKKU_PANEL_FRAME_API
+    if (g_panel_fault) {
+        /* The server was reached, but the panel failed: not an image to keep.
+         * The cfg still names the previous slot; the next reset boots it. */
+        hlog("hokku: new firmware reached the server but the panel failed: not confirmed\n");
+        return;
+    }
+#endif
     hokku_rollback_commit();
     if (g_rollback_armed) {
         /* Could not repoint the cfg: the next reset rolls back. Better than
@@ -738,7 +944,16 @@ static void hokku_ota_confirm(void)
     }
     g_ota_pending = 0;
     st->ota_pending = 0;
-    hokku_state_save();
+#if HOKKU_CONFIRM_BY_TAG
+    {
+        uint16_t tag = hokku_build_tag();
+        st->confirmed_slot   = (uint8_t)(g_boot_seq + 1);
+        st->confirmed_tag[0] = (uint8_t)(tag & 0xFF);
+        st->confirmed_tag[1] = (uint8_t)(tag >> 8);
+    }
+#endif
+    if (hokku_state_save() != 0)
+        hlog("hokku: could not record the confirmation — the next boot asks again\n");
     hlog("hokku: new firmware reached the server: confirmed (seq %d)\n", (int)g_boot_seq);
 }
 
@@ -755,6 +970,9 @@ static void ota_rollback(void *c)
     (void)c;
     hlog("hokku: new firmware never reached the server: rolling back to seq %d\n",
          (g_boot_seq + 1) % IMAGE_SEQ_NUM);
+#if HOKKU_PANEL_FRAME_API
+    epd_sleep();             /* nothing left powered on the panel across the reset */
+#endif
     OS_MSleep(200);          /* flush the log over UART */
     HAL_WDG_Reboot();        /* the cfg still names the previous slot */
 }
@@ -891,6 +1109,9 @@ static void refresh_thread_fn(void *arg)
                                                             HOKKU_HIBERNATE_MAX_S);
             hokku_state_save();
             led_park_for_sleep();                   /* nothing driving the LEDs while asleep */
+#if HOKKU_PANEL_FRAME_API
+            epd_sleep();                            /* panel parked across hibernation */
+#endif
             hokku_hibernate(secs);                  /* restarts on wake */
         } else {
             /* USB/awake: wait out the schedule on the running clock (no drift
@@ -961,6 +1182,7 @@ static void net_cb(uint32_t event, uint32_t data, void *arg)
         break;
     }
 }
+#endif /* !HOKKU_TRIAL */
 
 /*
  * XR872AT XIP bias fix.
@@ -981,7 +1203,9 @@ static void net_cb(uint32_t event, uint32_t data, void *arg)
  * (pm_start, flash, image), call HAL_Xip_Init() with the offset hardcoded so it
  * cannot depend on the failing lookup, then force BIAS_ADDR0 as a safety net.
  */
+#ifndef OPI_MEM_CTRL_BIAS_ADDR0   /* the host tests point it at a variable */
 #define OPI_MEM_CTRL_BIAS_ADDR0   (*(volatile uint32_t *)0x4000B088U)
+#endif
 #define XIP_BIAS_ENABLE           0x80000000U
 
 /*
@@ -1002,9 +1226,16 @@ static void net_cb(uint32_t event, uint32_t data, void *arg)
  * MUST map its OWN app_xip: a fixed slot-0 offset would send a slot-1 (OTA'd) image
  * to slot 0's code on its first XIP instruction and MemManage-fault. So the offset
  * is derived from the slot we actually booted, not hardcoded.
+ *
+ * Both values are pinned by the build: image.cfg places app_xip at flash_offs
+ * 76K (0x13000, + the 64-byte section header) of every image, and the slot
+ * spacing is the boot header's (bl_size 0x8000, slot 1 at 0x181000), which the
+ * Bigme F13 shares with the F7. ci-build checks the app_xip offset in the
+ * built image (common/xr872/tools/check_image.sh).
  */
 #define XIP_FLASH_DATA_OFFSET     0x13040U   /* slot 0 app_xip data */
 #define XIP_SLOT_STRIDE           0x179000U  /* per-slot app_xip spacing */
+#define XIP_SLOT0_APP_ADDR        0x8000U    /* slot 0 app base = bl_size */
 
 extern void pm_start(void);
 extern int  HAL_Flash_Init(uint32_t flash);
@@ -1039,8 +1270,43 @@ static uint32_t hokku_xip_offset(uint32_t boot_seq)
  * cfg and crash-loop. image_set_cfg only persists IMAGE_STATE_VERIFIED and does a
  * write+readback (2 tries) internally; we arm the watchdog only if it succeeded.
  *
- * All callees are ROM functions (image_*, HAL_WDG_*), valid before XIP is up.
+ * All callees are ROM functions (image_*, HAL_WDG_*), valid before XIP is up,
+ * plus hokku_layout_known (this object, linked to SRAM); check_boot_placement.sh
+ * verifies that on the linked image.
+ *
+ * Either slot may be the one booted: the target is always the other one, so an
+ * image in slot 0 falls back to slot 1 and an image in slot 1 to slot 0.
  */
+#if HOKKU_RESCUE_HATCH
+/*
+ * The boot header this firmware is built for, exactly: the stock Bigme F13
+ * layout (the F7's too), as the SDK's image_init() decodes it into the OTA
+ * parameters. bl_size 0x8000, slot 0 at 0x8000, slot 1 one XIP_SLOT_STRIDE
+ * further (the pinned XIP offsets), the boot cfg ("selector") in its own 4 KB
+ * at 0x180000 on flash 0, and no XZ slot (an XZ size would let the loader
+ * decompress into slot 0). The header's image size (priv[2], 0x5FC KB)
+ * includes the 32 KB loader, so img_max_size is 0x5DC KB (slot 1
+ * [0x181000, 0x2F8000)). Anything else is not a layout this firmware knows:
+ * the boot cfg is not touched.
+ */
+#define HOKKU_OTA_CFG_ADDR        0x180000U
+#define HOKKU_OTA_CFG_SIZE        0x1000U
+#define HOKKU_IMG_MAX_KB          (0x5FCU - XIP_SLOT0_APP_ADDR / 1024U)
+
+static int hokku_layout_known(const image_ota_param_t *iop)
+{
+    return iop != NULL &&
+           iop->bl_size == XIP_SLOT0_APP_ADDR &&
+           iop->addr[0] == XIP_SLOT0_APP_ADDR &&
+           iop->addr[1] == XIP_SLOT0_APP_ADDR + XIP_SLOT_STRIDE &&
+           iop->ota_addr == HOKKU_OTA_CFG_ADDR && iop->ota_size == HOKKU_OTA_CFG_SIZE &&
+           iop->ota_flash == 0 && iop->flash[0] == 0 && iop->flash[1] == 0 &&
+           iop->img_max_size == HOKKU_IMG_MAX_KB &&
+           iop->img_xz_max_size == IMAGE_INVALID_SIZE;
+}
+#endif
+
+#if !HOKKU_TRIAL
 static void hokku_rollback_arm(void)
 {
     image_cfg_t   cfg;
@@ -1049,6 +1315,21 @@ static void hokku_rollback_arm(void)
     g_boot_seq = image_get_running_seq();
     image_seq_t good = (image_seq_t)((g_boot_seq + 1) % IMAGE_SEQ_NUM);
 
+#if HOKKU_RESCUE_HATCH
+    /* Touch the boot cfg only under the exact boot header this image is built
+     * for, and only when it reads as VERIFIED for the slot we run from: the
+     * SDK's image_init() falls back to seq 0 when it cannot read the cfg, and
+     * a slot-1 image trusting that would take ITSELF for the fallback. */
+    if (g_boot_seq >= IMAGE_SEQ_NUM || !hokku_layout_known(image_get_ota_param())) {
+        HOKKU_ARM_RESULT("not armed: not the boot header this image is built for; boot cfg not written");
+        return;
+    }
+    if (image_get_cfg(&cfg) != 0 || cfg.state != IMAGE_STATE_VERIFIED || cfg.seq != g_boot_seq) {
+        HOKKU_ARM_RESULT("not armed: boot cfg does not read VERIFIED for this slot; not written");
+        return;
+    }
+#endif
+
     /* Only arm if the fallback slot actually holds a valid image. An OTA erases
      * its target (the "other") slot UP FRONT, before downloading — so a failed or
      * interrupted OTA can leave that slot blank. Repointing the boot cfg at a
@@ -1056,8 +1337,10 @@ static void hokku_rollback_arm(void)
      * (the exact "both slots dead" case). If the fallback isn't valid, skip the
      * rollback this boot: run our own (booted) slot best-effort; USB BROM recovery
      * remains the backstop. All callees here are ROM funcs, valid before XIP. */
-    if (image_check_sections(good) != IMAGE_VALID)
+    if (image_check_sections(good) != IMAGE_VALID) {
+        HOKKU_ARM_RESULT("not armed: no valid image in the other slot; boot cfg not written");
         return;
+    }
 
     cfg.seq   = good;
     cfg.state = IMAGE_STATE_VERIFIED;
@@ -1065,8 +1348,18 @@ static void hokku_rollback_arm(void)
         /* Could not repoint the cfg (flash write/readback failed). Arming the
          * watchdog now would crash-loop into our own (unproven) slot, so don't.
          * We boot best-effort; USB BROM recovery remains the backstop. */
+        HOKKU_ARM_RESULT("not armed: boot cfg write failed; its state is unknown");
         return;
     }
+#if HOKKU_RESCUE_HATCH
+    /* image_set_cfg() compares its own write; this reads the cfg back the way
+     * the next boot's image_init() decodes it. */
+    if (image_get_cfg(&cfg) != 0 || cfg.seq != good || cfg.state != IMAGE_STATE_VERIFIED) {
+        HOKKU_ARM_RESULT("not armed: boot cfg did not read back VERIFIED for the other slot; "
+                         "its state is unknown");
+        return;
+    }
+#endif
 
     memset(&wdg, 0, sizeof(wdg));
     wdg.hw.event      = WDG_EVT_RESET;          /* full system reset -> ROM -> bootloader */
@@ -1075,6 +1368,7 @@ static void hokku_rollback_arm(void)
     HAL_WDG_Init(&wdg);
     HAL_WDG_Start();
     g_rollback_armed = 1;
+    HOKKU_ARM_RESULT("armed: boot cfg read back VERIFIED for the other slot; watchdog running");
 }
 
 /*
@@ -1127,6 +1421,102 @@ static void hokku_rollback_boot_ok(int pending)
     hlog("hokku: new firmware in seq %d; seq %d stays selected until a fetch "
          "reaches the server\n", (int)g_boot_seq, (g_boot_seq + 1) % IMAGE_SEQ_NUM);
 }
+#endif /* !HOKKU_TRIAL */
+
+#if HOKKU_TRIAL
+/*
+ * Trial image (HOKKU_TRIAL=1): a serial-only first boot from slot 1, whose
+ * only job is to put the image in slot 0 back in charge, prove that it did,
+ * and then sit on the console. The SDK loader has no one-shot boot: a
+ * VERIFIED cfg naming slot 1 starts slot 1 on EVERY reset, so until the cfg
+ * reads slot 0 again any reset must end in the ROM download mode instead
+ * (the host repairs the cfg from there), never in this image again or in
+ * code that has not run before.
+ *
+ * Order (level0, before XIP):
+ *   1. guard: boot flag SYS_UPDATE (read back) and a 16 s watchdog, so a hang
+ *      or fault anywhere below resets into the ROM download mode;
+ *   2. the rescue hatch (5 s window);
+ *   3. pm_start, HAL_Flash_Init, image_init: both must succeed;
+ *   4. the exact stock boot header (hokku_layout_known);
+ *   5. started from slot 1 by a cfg that reads VERIFIED slot 1 (image_init's
+ *      running seq falls back to 0 on a read error, so the cfg is read here);
+ *   6. slot 0 passes image_check_sections();
+ *   7. cfg -> VERIFIED slot 0, then read back as VERIFIED slot 0;
+ *   8. boot flag back to COLD_RESET (read back): from here any reset starts
+ *      slot 0;
+ *   9. XIP for slot 1 (must succeed).
+ * Any failure prints what happened and what the boot cfg is known to hold,
+ * then enters the ROM download mode. Nothing else here writes flash.
+ */
+enum { TRIAL_CFG_UNTOUCHED, TRIAL_CFG_UNKNOWN, TRIAL_CFG_SLOT0 };
+
+static void hokku_trial_fail(const char *step, int cfg_known) __attribute__((noreturn));
+static void hokku_trial_fail(const char *step, int cfg_known)
+{
+    static const char *const cfg_msg[] = {
+        "hokku: trial: boot cfg not written\r\n",
+        "hokku: trial: boot cfg state UNKNOWN - read it from the ROM before anything else\r\n",
+        "hokku: trial: boot cfg read back VERIFIED slot 0\r\n",
+    };
+
+    hokku_rescue_print("\r\nhokku: trial: FAILED: ");
+    hokku_rescue_print(step);
+    hokku_rescue_print("\r\n");
+    hokku_rescue_print(cfg_msg[cfg_known]);
+    hokku_rescue_print("hokku: trial: entering the ROM download mode\r\n");
+    hokku_rescue_enter_brom();
+}
+
+/* Step 1: from here on a reset enters the ROM download mode. */
+static void hokku_trial_guard(void)
+{
+    WDG_InitParam wdg;
+
+    if (!hokku_rescue_brom_on_reset(true))
+        hokku_trial_fail("ROM-on-reset could not be set", TRIAL_CFG_UNTOUCHED);
+    memset(&wdg, 0, sizeof(wdg));
+    wdg.hw.event      = WDG_EVT_RESET;
+    wdg.hw.timeout    = WDG_TIMEOUT_16SEC;
+    wdg.hw.resetCycle = WDG_DEFAULT_RESET_CYCLE;
+    if (HAL_WDG_Init(&wdg) != HAL_OK)
+        hokku_trial_fail("watchdog init", TRIAL_CFG_UNTOUCHED);
+    HAL_WDG_Start();
+    hokku_rescue_print("\r\nhokku: trial: ROM download mode on any reset until the boot cfg "
+                       "reads slot 0\r\n");
+}
+
+/* Steps 4-8. Returns only with the boot cfg read back as VERIFIED slot 0. */
+static void hokku_trial_arm(int init_ok)
+{
+    image_cfg_t cfg;
+
+    if (!init_ok)
+        hokku_trial_fail("flash or image init", TRIAL_CFG_UNTOUCHED);
+    if (!hokku_layout_known(image_get_ota_param()))
+        hokku_trial_fail("not the stock boot header", TRIAL_CFG_UNTOUCHED);
+    g_boot_seq = image_get_running_seq();
+    if (g_boot_seq != 1 || image_get_cfg(&cfg) != 0 || cfg.seq != 1 ||
+        cfg.state != IMAGE_STATE_VERIFIED)
+        hokku_trial_fail("not started from slot 1 by a VERIFIED boot cfg", TRIAL_CFG_UNTOUCHED);
+    if (image_check_sections(0) != IMAGE_VALID)
+        hokku_trial_fail("slot 0 holds no valid image", TRIAL_CFG_UNTOUCHED);
+
+    cfg.seq   = 0;
+    cfg.state = IMAGE_STATE_VERIFIED;
+    if (image_set_cfg(&cfg) != 0)
+        hokku_trial_fail("boot cfg write", TRIAL_CFG_UNKNOWN);
+    if (image_get_cfg(&cfg) != 0 || cfg.seq != 0 || cfg.state != IMAGE_STATE_VERIFIED)
+        hokku_trial_fail("boot cfg readback", TRIAL_CFG_UNKNOWN);
+    g_rollback_armed = 1;
+
+    if (!hokku_rescue_brom_on_reset(false))
+        hokku_trial_fail("ROM-on-reset could not be cleared", TRIAL_CFG_SLOT0);
+    HOKKU_ARM_RESULT("boot cfg read back VERIFIED slot 0 before XIP; any reset starts slot 0");
+    hokku_rescue_print("hokku: trial: boot cfg read back VERIFIED slot 0; any reset now "
+                       "starts slot 0\r\n");
+}
+#endif /* HOKKU_TRIAL */
 
 #if HOKKU_B0_WDGTEST
 /* Phase B0 watchdog-semantics test. Prints reset cause; on a cold/power-on boot it
@@ -1173,6 +1563,136 @@ static void hokku_b0_wdgtest(void)
 }
 #endif /* HOKKU_B0_WDGTEST */
 
+#if HOKKU_RESCUE_HATCH
+/*
+ * `status`: the boot cfg as it reads right now and the slot it selects. Per
+ * the SDK loader only a VERIFIED cfg selects its slot; any other cfg,
+ * unreadable included, selects slot 0 (and a slot that fails to load falls
+ * back to slot 0 too, which this cannot see).
+ */
+static void hokku_status_boot_cfg(void)
+{
+    image_cfg_t cfg;
+    int sel;
+
+    if (image_get_cfg(&cfg) != 0) {
+        printf("status: boot_cfg=unreadable (selects slot 0, %s)\n",
+               g_boot_seq == 0 ? "this image" : "the other slot");
+        return;
+    }
+    sel = cfg.state == IMAGE_STATE_VERIFIED ? (int)cfg.seq : 0;
+    printf("status: boot_cfg=seq %d %s (selects slot %d, %s)\n", (int)cfg.seq,
+           cfg.state == IMAGE_STATE_VERIFIED ? "VERIFIED" : "NOT verified", sel,
+           sel == (int)g_boot_seq ? "this image" : "the other slot");
+}
+#endif
+
+#if HOKKU_TRIAL
+/* `status` (trial): which image this is and what the boot cfg holds. */
+void hokku_status_print(void)
+{
+    printf("status: fw=%s model=%s image=%s %s\n", FIRMWARE_VERSION, SCREEN_MODEL,
+           hokku_target_marker, hokku_trial_marker);
+    printf("status: slot=%d trial: serial only, never confirmed\n", (int)g_boot_seq);
+    printf("status: fallback=%s\n", g_arm_result);
+    hokku_status_boot_cfg();
+}
+#else
+/*
+ * `status` console command: which image this is, where it booted from, whether
+ * it is confirmed, and how the panel is doing. Facts only, no secrets (no WiFi
+ * credentials, no server URL).
+ */
+void hokku_status_print(void)
+{
+    const hokku_state_t *st = hokku_state_get();
+    const char *confirm;
+
+    if (g_ota_pending)
+        confirm = "pending (confirms when a fetch reaches the server)";
+    else if (g_rollback_armed)
+        confirm = "NOT confirmed (boot cfg could not be pointed back here)";
+    else
+        confirm = "confirmed";
+
+    printf("status: fw=%s model=%s image=%s %s\n", FIRMWARE_VERSION, SCREEN_MODEL,
+           hokku_target_marker, hokku_trial_marker);
+    printf("status: slot=%d rollback_armed=%d confirm=%s\n", (int)g_boot_seq,
+           g_rollback_armed, confirm);
+#if HOKKU_RESCUE_HATCH
+    printf("status: fallback=%s\n", g_arm_result);
+    hokku_status_boot_cfg();
+#else
+    {
+        image_cfg_t cfg;
+
+        if (image_get_cfg(&cfg) == 0)
+            printf("status: boot_cfg=seq %d (%s)\n", (int)cfg.seq,
+                   cfg.seq == g_boot_seq ? "this image" : "the other slot");
+        else
+            printf("status: boot_cfg=unreadable\n");
+    }
+#endif
+    printf("status: confirmed_record=%d ota_pending_record=%d\n",
+           (int)st->confirmed_slot - 1, (int)st->ota_pending - 1);
+    printf("status: panel=%s fault=%d last_frame=%s\n",
+           g_epd_ready ? "ready" : "not initialised", g_panel_fault, g_frame_last);
+}
+#endif /* HOKKU_TRIAL */
+
+#if HOKKU_RESCUE_HATCH
+/*
+ * Strong override of the SDK's __weak platform_init_level0 (runs from SRAM,
+ * before XIP is mapped), Bigme F13.
+ *
+ * The early rescue hatch (AGENTS.md, flashing rule 3; design and code after
+ * tenRabbits' Bigme F7 Pro port, Dmitry Novikov) opens FIRST, before
+ * pm_start, the flash and image init and the boot cfg write, so none of
+ * those can take it with them; only a trial's ROM-on-reset guard runs before
+ * it. It needs only UART0 (stdout_init, before main) and ROM/SRAM code; see
+ * common/xr872/rescue.c. On the magic it reboots into the BROM. A production
+ * image has no watchdog while it listens: the hatch is a bounded busy-poll.
+ * Then the init results are checked, the boot cfg is armed (production) or
+ * the trial's fallback verified (else ROM), and XIP is mapped for the slot
+ * we run from.
+ */
+void platform_init_level0(void)
+{
+    uint32_t xip_off;
+    int      init_ok;
+
+#if HOKKU_TRIAL
+    hokku_trial_guard();
+    hokku_rescue_hatch(HOKKU_RESCUE_WINDOW_TRIAL_MS);
+#else
+    hokku_rescue_hatch(hokku_rescue_window_ms(hokku_rescue_is_hibernation_wake()));
+#endif
+    pm_start();
+    init_ok = HAL_Flash_Init(0) == 0;
+    if (image_init(0, 0, 0) != 0)
+        init_ok = 0;
+#if HOKKU_TRIAL
+    hokku_trial_arm(init_ok);
+    xip_off = hokku_xip_offset(g_boot_seq);
+    if (HAL_Xip_Init(0, xip_off) != 0)
+        hokku_trial_fail("XIP init", TRIAL_CFG_SLOT0);
+#else
+    if (init_ok) {
+        hokku_rollback_arm();
+    } else {
+        /* Running seq as image_init left it (0 when it failed early): the
+         * slot whose app_xip gets mapped below, best effort. */
+        g_boot_seq = image_get_running_seq();
+        HOKKU_ARM_RESULT("not armed: flash or image init failed; boot cfg not written");
+    }
+    xip_off = hokku_xip_offset(g_boot_seq);
+    HAL_Xip_Init(0, xip_off);                /* sets read mode + BIAS_ADDR0 */
+#endif
+    platform_cache_init();
+    /* Belt-and-suspenders, as on the F7: force the bias. */
+    OPI_MEM_CTRL_BIAS_ADDR0 = XIP_BIAS_ENABLE | xip_off;
+}
+#else
 /* Strong override of the SDK's __weak platform_init_level0 (runs from SRAM). */
 void platform_init_level0(void)
 {
@@ -1203,7 +1723,30 @@ void platform_init_level0(void)
         OPI_MEM_CTRL_BIAS_ADDR0 = XIP_BIAS_ENABLE | xip_off;
     }
 }
+#endif /* HOKKU_RESCUE_HATCH */
 
+#if HOKKU_TRIAL
+/*
+ * The trial's main(): the boot milestone, a report, and the console. Nothing
+ * else runs: no WiFi (PRJCONF_NET_EN is 0 for this build), no panel, no LEDs,
+ * no config or state, no OTA, no refresh thread. The console offers `status`
+ * and `upgrade` (common/xr872/hokku_console.c). The boot cfg already reads
+ * slot 0 (level0 returns only once it does), so the watchdog is no longer
+ * needed: a hang here waits for a reset, and any reset starts slot 0.
+ */
+int main(void)
+{
+    platform_init();
+    HAL_WDG_Stop();
+
+    printf("\nhokku %s TRIAL firmware (serial only)\n", SCREEN_NAME);
+    printf("hokku: image %s %s\n", hokku_target_marker, hokku_trial_marker);
+    hokku_status_print();
+    printf("hokku: trial: no WiFi, panel, LEDs, config, state or OTA; "
+           "commands: status, upgrade\n");
+    return 0;
+}
+#else
 /*
  * WiFi credential persistence.
  *
@@ -1279,7 +1822,7 @@ int hokku_wifi_provision(const char *ssid, const char *psk)
     if (sysinfo_save() != 0)
         hlog("hokku: WARNING sysinfo_save failed — creds NOT persisted\n");
     else
-        hlog("hokku: WiFi creds saved to sysinfo (ssid '%s')\n", ssid);
+        hlog("hokku: WiFi creds saved to sysinfo\n");
 
     return hokku_wifi_connect(si->wlan_sta_param.ssid, si->wlan_sta_param.ssid_len,
                               si->wlan_sta_param.psk);
@@ -1288,14 +1831,13 @@ int hokku_wifi_provision(const char *ssid, const char *psk)
 /* Connect using creds previously saved in sysinfo. No-op if none saved. */
 static void hokku_wifi_connect_saved(void)
 {
-    struct sysinfo *si = sysinfo_get();
+    const struct sysinfo *si = sysinfo_get();
 
     if (si == NULL || si->wlan_sta_param.ssid_len == 0) {
         hlog("hokku: no saved WiFi — provision once with: wifi <ssid> <password>\n");
         return;
     }
-    hlog("hokku: auto-connecting to saved SSID '%.*s'\n",
-           si->wlan_sta_param.ssid_len, si->wlan_sta_param.ssid);
+    hlog("hokku: auto-connecting to the saved network\n");
     hokku_wifi_connect(si->wlan_sta_param.ssid, si->wlan_sta_param.ssid_len,
                        si->wlan_sta_param.psk);
 }
@@ -1315,7 +1857,11 @@ int main(void)
      * the green LED is unconfirmed — see led.c.) */
     led_init();
 
-    printf("\nhokku bigme-f7 firmware\n");
+    printf("\nhokku %s firmware\n", SCREEN_NAME);
+    printf("hokku: image %s %s\n", hokku_target_marker, hokku_trial_marker);
+#if HOKKU_RESCUE_HATCH
+    printf("hokku: slot %d, fallback %s\n", (int)g_boot_seq, g_arm_result);
+#endif
 
 #if HOKKU_B0_WDGTEST
     hokku_b0_wdgtest();   /* hangs on cold boot (WDG fires); reports+returns on WDG boot */
@@ -1338,6 +1884,14 @@ int main(void)
         else
             st->ota_pending = 0;
     }
+#if HOKKU_CONFIRM_BY_TAG
+    /* An image not recorded as confirmed in this slot (a USB flash, a first
+     * boot with no state, an image an OTA just wrote) proves itself the same
+     * way: pending until a fetch reaches the server, the other slot selected
+     * meanwhile. Only possible when level0 could select the other slot. */
+    if (g_rollback_armed && !hokku_confirmed_here(st))
+        g_ota_pending = 1;
+#endif
 
     /* Boot-critical path (XIP + SDK init + console) survived: stop the try-boot
      * watchdog, and adopt this image unless it still has to prove itself. Must
@@ -1395,3 +1949,4 @@ int main(void)
     return 0;
 #endif
 }
+#endif /* HOKKU_TRIAL */

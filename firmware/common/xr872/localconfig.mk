@@ -1,7 +1,8 @@
 #
-# Bigme F7 local build config
+# Local build config shared by the XR872 screens (Bigme F7, Bigme F13)
 #
-# HOSC = 40 MHz crystal (confirmed from Bigme F7 hardware analysis)
+# HOSC = 40 MHz crystal (confirmed from Bigme F7 hardware analysis; the Bigme F13 build
+#        uses the same value)
 # XIP  = y  (execute-in-place, reduces SRAM pressure)
 #
 

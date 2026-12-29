@@ -4,13 +4,40 @@
 #include "common/cmd/cmd_util.h"
 #include "common/cmd/cmd.h"
 
+/* Defined in hokku_app.c (both builds). */
+extern void     hokku_status_print(void);
+
+/*
+ * `status` — this image, its slot, whether it is confirmed (or pending, or a
+ * trial), what the boot cfg reads now, and how the last panel frame ended.
+ * No secrets.
+ */
+static enum cmd_status cmd_status_exec(char *cmd)
+{
+    (void)cmd;
+    cmd_write_respond(CMD_STATUS_OK, "OK");
+    hokku_status_print();
+    return CMD_STATUS_ACKED;
+}
+
+#if HOKKU_TRIAL
+/*
+ * The trial image's console (hokku_app.c "Trial image"): `status`, and
+ * `upgrade` into the ROM download mode. Nothing that reaches the network, the
+ * panel, the LEDs, the config, the state or an OTA exists in this build.
+ */
+static const struct cmd_data g_main_cmds[] = {
+    { "upgrade", cmd_upgrade_exec },
+    { "status",  cmd_status_exec },
+};
+#else
+#include "board.h"         /* hokku_battery_mv */
 #include "hokku_config.h"
 #include "interactive.h"
 #include "led.h"
 
-/* Defined in main.c. */
+/* The console of the shared XR872 application. Defined in hokku_app.c. */
 extern int      hokku_wifi_provision(const char *ssid, const char *psk);
-extern uint32_t hokku_battery_mv(void);
 extern void     hokku_ota_manual(void);
 extern int      hokku_frame_receive(void);
 
@@ -137,7 +164,7 @@ static enum cmd_status cmd_hokku_ota_exec(char *cmd)
  * No server, no WiFi, no render pipeline: the host sends exact bytes, the device
  * shows them. For bring-up and colour measurement, where the picture on the
  * glass has to be known precisely. Protocol in firmware/common/all/frame_proto.h;
- * host side is tools/f7_send_frame.py.
+ * host side is tools/send_frame.py.
  */
 static enum cmd_status cmd_frame_exec(char *cmd)
 {
@@ -193,7 +220,9 @@ static const struct cmd_data g_main_cmds[] = {
     { "frame",   cmd_frame_exec },
     { "upgrade", cmd_upgrade_exec },
     { "interactive", cmd_interactive_exec },
+    { "status",  cmd_status_exec },
 };
+#endif /* HOKKU_TRIAL */
 
 void main_cmd_exec(char *cmd)
 {

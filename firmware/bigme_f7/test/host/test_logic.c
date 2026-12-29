@@ -1,5 +1,7 @@
 /*
- * test_logic.c — host-side unit tests for pure logic in hokku_config.c/main.c:
+ * test_logic.c — host-side unit tests for the shared XR872 application
+ * (firmware/common/xr872/hokku_app.c) as built for the Bigme F7, plus
+ * hokku_config.c and the F7's board.c:
  *   - hokku_xip_offset          (per-slot XIP flash offset arithmetic)
  *   - hokku_should_sleep        (power-mode decision)
  *   - read_resp_header_uint/str (HTTP response header parsing)
@@ -57,6 +59,8 @@
 #include "mocks/lwip/ip_addr.h"
 #include "mocks/image/image.h"
 #include "mocks/image/fdcm.h"
+#include "mocks/image/flash.h"
+#include "mock_image.h"     /* AWIH images in the mock flash (common/xr872/test) */
 #include "mocks/ota/ota.h"
 #include "mocks/driver/chip/hal_wdg.h"
 #include "mocks/driver/chip/hal_adc.h"
@@ -94,7 +98,10 @@
 #include "../../../common/xr872/http_util.c"   /* read_resp_header_uint/str */
 #include "../../../common/xr872/pm.c"          /* hokku_hibernate */
 #include "../../../common/xr872/state.c"       /* persistent runtime state */
-#include "../../main.c"
+#include "../../../common/all/image_marker.c"  /* OTA image identity markers */
+#include "../../../common/xr872/image_target.c" /* slot window + OTA image check */
+#include "../../board.c"                       /* hokku_battery_mv */
+#include "../../../common/xr872/hokku_app.c"   /* the shared application */
 
 #undef main
 #undef static
@@ -1152,11 +1159,11 @@ static void test_ota_refused_while_pending(void)
 
 static void test_ota_success_marks_new_slot_pending(void)
 {
+    static const char f7_img[] = "code\0HOKKU_TARGET:bigme_f7;\0HOKKU_TRIAL:0;\0data";
+
     reset_all_mocks();
-    memset(&g_test_iop, 0, sizeof(g_test_iop));
-    g_test_iop.bl_size = 0x8000;
-    g_test_iop.addr[1] = 0x181000;
-    g_test_iop.img_max_size = 1500;
+    mock_image_layout(&g_test_iop);
+    mock_image_write(&g_test_iop, 1, f7_img, sizeof(f7_img));
     _mock_image_ota_param = &g_test_iop;
     _mock_image_running_seq = 0;                  /* writes slot 1 */
     hokku_do_ota("1.0");
@@ -1171,6 +1178,45 @@ static void test_ota_success_marks_new_slot_pending(void)
     hokku_do_ota("1.0");
     CHECK(hokku_state_get()->ota_pending == 0 && strstr(_mock_epd_text, "(download)"),
           "ota: a failed download leaves nothing pending and says so");
+}
+
+/* The F7 still installs an image built before the markers existed, but never
+ * one marked for another screen or a trial image, in either slot direction.
+ * Returns 1 when the written slot was selected (ota_verify_image ran). */
+static int ota_with_image(image_seq_t running, const void *img, uint32_t len)
+{
+    reset_all_mocks();
+    mock_image_layout(&g_test_iop);
+    mock_image_write(&g_test_iop, (image_seq_t)((running + 1) % IMAGE_SEQ_NUM), img, len);
+    _mock_image_ota_param = &g_test_iop;
+    _mock_image_running_seq = running;
+    hokku_do_ota("1.0");
+    return _mock_ota_verify_image_called;
+}
+
+static void test_ota_image_identity(void)
+{
+    static const char old_f7[] = "code\0no markers in older images\0";
+    static const char f13[]    = "HOKKU_TARGET:bigme_f13;\0HOKKU_TRIAL:0;\0";
+    static const char trial[]  = "HOKKU_TARGET:bigme_f7;\0HOKKU_TRIAL:1;\0";
+
+    CHECK(ota_with_image(0, old_f7, sizeof(old_f7)) == 1 &&
+          ota_with_image(1, old_f7, sizeof(old_f7)) == 1,
+          "ota: an unmarked (older) F7 image is still installed, both directions");
+    CHECK(ota_with_image(1, f13, sizeof(f13)) == 0 && ota_with_image(0, f13, sizeof(f13)) == 0,
+          "ota: an image marked for the Bigme F13 is refused before the slot is selected");
+    CHECK(_mock_image_set_cfg_call_count == 0 && hokku_state_get()->ota_pending == 0 &&
+          strstr(_mock_epd_text, "(check)") != NULL,
+          "ota: a refused image changes neither the boot cfg nor the state");
+    CHECK(ota_with_image(0, trial, sizeof(trial)) == 0, "ota: a trial image is refused");
+
+    reset_all_mocks();
+    mock_image_layout(&g_test_iop);
+    mock_image_write(&g_test_iop, 1, old_f7, sizeof(old_f7));
+    ((section_header_t *)&_mock_flash[0x181000])->header_chksum = 0xDEAD;
+    _mock_image_ota_param = &g_test_iop;
+    hokku_do_ota("1.0");
+    CHECK(_mock_ota_verify_image_called == 0, "ota: an image with a corrupt app header is refused");
 }
 
 int main(void)
@@ -1265,6 +1311,7 @@ int main(void)
     test_not_pending_fetches_once();
     test_ota_refused_while_pending();
     test_ota_success_marks_new_slot_pending();
+    test_ota_image_identity();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return (g_fail > 0) ? 1 : 0;

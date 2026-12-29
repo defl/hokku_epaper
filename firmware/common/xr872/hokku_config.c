@@ -1,3 +1,6 @@
+/* Not part of a trial image (HOKKU_TRIAL, hokku_app.c): it neither reads
+ * nor writes the user config, so this is compiled out of it. */
+#if !HOKKU_TRIAL
 #include "hokku_config.h"
 
 #include <stdio.h>
@@ -5,15 +8,18 @@
 
 #include "image/fdcm.h"
 #include "screen_ident.h"
+#include "board.h"         /* the screen's HOKKU_CFG_ADDR and HOKKU_SCREEN_NAME */
 
 /*
- * Flash location for the config blob. 0x340000 is 64 KB-aligned and sits in the
- * large free region (0x332000-0x3ff000, all-0xFF on the OEM units) ABOVE the OEM
- * config partition. The slot-0 flasher (writes 0x8000.. + OTA cfg 0x180000) and
- * an A/B OTA (writes the inactive slot) both leave this untouched.
+ * Flash location for the config blob: HOKKU_CFG_ADDR from the screen's
+ * board.h (Bigme F7: 0x340000, 64 KB-aligned in the free region above the OEM
+ * config partition). The slot flashers (an app slot + the OTA cfg) and an A/B
+ * OTA (the inactive slot) leave it untouched.
  */
+#ifndef HOKKU_CFG_ADDR
+#error "board.h must define HOKKU_CFG_ADDR"
+#endif
 #define HOKKU_CFG_FLASH   0
-#define HOKKU_CFG_ADDR    0x340000U
 #define HOKKU_CFG_SIZE    0x1000U
 
 /*
@@ -37,7 +43,7 @@ static void hokku_config_defaults(void)
     g_cfg.version = HOKKU_CFG_VERSION;
     /* mDNS name of the Hokku server/appliance (lwIP 2.x resolves .local). */
     strncpy(g_cfg.server_url, "http://hokku.local:8080/hokku/screen/", HOKKU_URL_MAX - 1);
-    strncpy(g_cfg.screen_name, "bigme-f7", HOKKU_NAME_MAX - 1);
+    strncpy(g_cfg.screen_name, HOKKU_SCREEN_NAME, HOKKU_NAME_MAX - 1);
     /* DHCP by default; `cfg ip <ip> <gw> <nm>` opts into a static address. */
     g_cfg.use_dhcp = 1;
     /* AUTO: stay awake on USB, deep-sleep on battery. Verified on hardware
@@ -114,3 +120,4 @@ int hokku_config_set_screen_name(const char *name)
     }
     return 0;
 }
+#endif /* !HOKKU_TRIAL */

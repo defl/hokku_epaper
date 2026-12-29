@@ -65,10 +65,8 @@ After the first flash, all further updates go
   the unit must be **power-cycled with a long-press** to actually run the new
   image — a USB replug is not a power cycle while the battery is charged. Tooling
   passes `reboot=False` for this reason.
-- **The version string is hardcoded** as `FIRMWARE_VERSION` at the top of
-  `main.c` — unlike the ESP32 screens, which read a `VERSION` file at build time.
-  There is no `firmware/bigme_f7/VERSION`; update `main.c` when bumping. Worth
-  unifying, but it needs Makefile changes and a full SDK build to verify.
+- **The version string** is `FIRMWARE_VERSION` in `hokku_version.h`. The
+  application and console are shared with the F13 in `firmware/common/xr872/`.
 - **Don't change the panel init sequence** without reading
   [`epd_init_analysis.md`](../../docs/screens/bigme_f7/epd_init_analysis.md) and
   [`display_driver.md`](../../docs/screens/bigme_f7/display_driver.md). The

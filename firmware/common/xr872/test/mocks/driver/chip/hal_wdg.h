@@ -28,9 +28,10 @@ static int         _mock_wdg_start_called;
 static int         _mock_wdg_stop_called;
 static int         _mock_wdg_reboot_called;
 static WDG_InitParam _mock_wdg_init_last;
+static HAL_Status  _mock_wdg_init_result;   /* HAL_OK (0) unless a test sets it */
 
 static inline HAL_Status HAL_WDG_Init(const WDG_InitParam *param)
-{ _mock_wdg_init_last = *param; _mock_wdg_init_called++; return HAL_OK; }
+{ _mock_wdg_init_last = *param; _mock_wdg_init_called++; return _mock_wdg_init_result; }
 static inline void HAL_WDG_Start(void) { _mock_wdg_start_called++; }
 static inline void HAL_WDG_Stop(void) { _mock_wdg_stop_called++; }
 static inline void HAL_WDG_Reboot(void) { _mock_wdg_reboot_called++; }

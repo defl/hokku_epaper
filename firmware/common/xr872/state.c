@@ -1,3 +1,6 @@
+/* Not part of a trial image (HOKKU_TRIAL, hokku_app.c): it neither reads
+ * nor writes its runtime state, so this is compiled out of it. */
+#if !HOKKU_TRIAL
 #include "state.h"
 
 #include <stddef.h>
@@ -6,15 +9,18 @@
 
 #include "image/fdcm.h"
 #include "frame_proto.h"   /* frame_proto_crc32: the shared CRC-32 */
+#include "board.h"         /* the screen's HOKKU_STATE_ADDR */
 
 /*
- * Flash area: 0x341000-0x343000, right after the config blob (0x340000) in the
- * free region above the OEM config partition (see hokku_config.c). Two 4 KB
- * erase blocks; nothing else writes here (the flashers touch only the boot
- * slots, the OTA cfg and the config sector).
+ * Flash area: two 4 KB erase blocks at HOKKU_STATE_ADDR from the screen's
+ * board.h (Bigme F7: 0x341000-0x343000, right after the config blob). Nothing
+ * else writes here (the flashers touch only the boot slots, the OTA cfg and
+ * the config sector).
  */
+#ifndef HOKKU_STATE_ADDR
+#error "board.h must define HOKKU_STATE_ADDR"
+#endif
 #define HOKKU_STATE_FLASH  0
-#define HOKKU_STATE_ADDR   0x341000U
 #define HOKKU_STATE_SIZE   0x2000U
 
 /* The wear figures in state.h assume a 64-byte record. */
@@ -82,3 +88,4 @@ int hokku_state_save(void)
     g_saved = g_state;
     return 0;
 }
+#endif /* !HOKKU_TRIAL */
