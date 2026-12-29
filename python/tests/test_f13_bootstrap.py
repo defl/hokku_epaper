@@ -413,6 +413,48 @@ def test_another_staged_image_needs_restore_first(stock, tmp_path):
 # ── Activation ───────────────────────────────────────────────────────────────
 
 
+def test_guarded_uses_production_store_gate_but_is_not_ota(stock, tmp_path):
+    image = make_image(trial=True, app_tail=b"HOKKU_GUARDED:1; idle=0\0")
+    device, folder = staged(stock, tmp_path, image)
+    prove(device, folder, stock)
+    with pytest.raises(ValueError, match="build mode"):
+        b.validate_image(image)
+    with pytest.raises(ValueError, match="production-from-stock"):
+        b.activate(device, folder, stock, image, sha(image), recovery="catch", confirm=YES)
+    device.data[b.STORE] = 0
+    with pytest.raises(ValueError, match="Reserved production store"):
+        b.activate(
+            device,
+            folder,
+            stock,
+            image,
+            sha(image),
+            recovery="catch",
+            production_from_stock=True,
+            confirm=YES,
+        )
+    assert device.data[b.OTA_ADDR : b.SLOT1_APP] == stock[b.OTA_ADDR : b.SLOT1_APP]
+    device.data[b.STORE] = 0xFF
+    asked = []
+    assert b.activate(
+        device,
+        folder,
+        stock,
+        image,
+        sha(image),
+        recovery="catch",
+        production_from_stock=True,
+        confirm=lambda text: asked.append(text) or True,
+    )
+    assert asked == ["recovery-proven", "activate-guarded"]
+    assert b.load_state(folder, stock)["production"]
+    trial_boots(device)
+    device.data[b.STORE + 2 * b.SEC] = 0
+    with pytest.raises(ValueError, match="outside the guarded"):
+        b.restore(device, folder, stock, confirm=YES, report=QUIET)
+    assert device.data[b.STORE + 2 * b.SEC] == 0
+
+
 def test_activation_needs_recorded_or_declared_recovery(stock, tmp_path):
     image = make_image(trial=True)
     device, folder = staged(stock, tmp_path, image)

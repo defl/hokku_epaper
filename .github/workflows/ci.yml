@@ -457,7 +457,7 @@ jobs:
       # Build for review only; don't distribute an unproven board image.
       - name: Build F13 diagnostics and production firmware
         run: |
-          for mode in serial watchdog panel network production; do
+          for mode in serial watchdog panel network guarded production; do
             trial=1
             if [ "$mode" = production ]; then trial=0; mode=serial; fi
             docker run --rm -e HOKKU_TRIAL="$trial" -e HOKKU_TRIAL_MODE="$mode" \

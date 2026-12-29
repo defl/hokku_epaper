@@ -10,7 +10,12 @@ extern "C" {
 #endif
 
 /* main thread stack — needs to handle HTTP + EPD bit-bang */
+#if HOKKU_GUARDED
+/* The scheduled fetch runs on main before console commands are admitted. */
+#define PRJCONF_MAIN_THREAD_STACK_SIZE  (12 * 1024)
+#else
 #define PRJCONF_MAIN_THREAD_STACK_SIZE  (4 * 1024)
+#endif
 #define PRJCONF_MAIN_THREAD_PRIO        OS_THREAD_PRIO_APP
 
 #define PRJCONF_SYS_CTRL_EN             1
@@ -63,7 +68,11 @@ extern "C" {
 /* This trial does HTTP directly from a console command, not a refresh task. */
 #define PRJCONF_CONSOLE_STACK_SIZE      (12 * 1024)
 #define PRJCONF_NET_EN                  1
+#if HOKKU_GUARDED
+#define PRJCONF_NET_PM_EN               1
+#else
 #define PRJCONF_NET_PM_EN               0
+#endif
 #elif HOKKU_TRIAL
 /* Serial-only trial (hokku_app.c): platform_init starts no net_ctrl, WLAN or
  * lwIP, and the SDK's network console commands are compiled out. A trial never

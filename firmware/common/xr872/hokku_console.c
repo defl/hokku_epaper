@@ -35,6 +35,17 @@ static enum cmd_status cmd_trial_frame_exec(char *cmd)
 #if HOKKU_TRIAL_NETWORK
 #include "trial_join.h"
 #include "trial_fetch.h"
+#if HOKKU_GUARDED
+#include "guarded.h"
+
+static enum cmd_status cmd_guard_exec(char *args)
+{
+    int result = guarded_command(args);
+    if (*args)
+        memset(args, 0, strlen(args));
+    return result == 0 ? CMD_STATUS_ACKED : CMD_STATUS_INVALID_ARG;
+}
+#endif
 
 static enum cmd_status cmd_trial_join_exec(char *args)
 {
@@ -77,6 +88,9 @@ static const struct cmd_data g_main_cmds[] = {
     { "link",    cmd_trial_link_exec },
     { "probe",   cmd_trial_probe_exec },
     { "show",    cmd_trial_show_exec },
+#if HOKKU_GUARDED
+    { "guard",   cmd_guard_exec },
+#endif
 #endif
 };
 #else
@@ -275,5 +289,10 @@ static const struct cmd_data g_main_cmds[] = {
 
 void main_cmd_exec(char *cmd)
 {
+#if HOKKU_GUARDED
+    /* One owner of the UART, station, panel and flash at a time. */
+    if (!guarded_idle())
+        return;
+#endif
     cmd_main_exec(cmd, g_main_cmds, cmd_nitems(g_main_cmds));
 }

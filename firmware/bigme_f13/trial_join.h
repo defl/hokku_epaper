@@ -12,4 +12,12 @@ int hokku_trial_io_ready(void);
  * association or DHCP has completed. Failure is reported on the UART as well. */
 int hokku_trial_join(void);
 int hokku_trial_online(void);
+
+#if HOKKU_GUARDED
+/* Only the explicit save command may provision the private flash sector.
+ * Both functions return 0 when association has started, not when online.
+ * Load is silent and returns only the validated screen URL. */
+int hokku_guarded_save(const char *url);
+int hokku_guarded_load(char url[64]);
+#endif
 #endif

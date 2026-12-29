@@ -33,7 +33,7 @@ every region first and are dry runs until --write.
                slot 1 only, header sector last; repeat until "Staging complete"
   5. activate  --backup DIR --port P --image IMG --sha256 H --write
                re-verifies loader, stock slot 0 and slot 1, then selects slot 1
-               (production images also need --production-from-stock)
+               (production and guarded images also need --production-from-stock)
 
 Recovery:
   --entry rescue    catch a Hokku image's early rescue hatch during a cold boot
@@ -139,7 +139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--production-from-stock",
         action="store_true",
-        help="activate: allow a production image to be selected from stock",
+        help="activate: allow a production or guarded image to be selected from stock",
     )
     ap.add_argument(
         "--write", action="store_true", help="enable interactive confirmation; otherwise dry-run"

@@ -103,6 +103,45 @@ With `HOKKU_TRIAL=1` three additional, separate diagnostic builds are available:
 
 No trial enables OTA. Obtain separate approval before powering the panel.
 
+### Guarded installation (experimental)
+
+`HOKKU_TRIAL=1 HOKKU_TRIAL_MODE=guarded` builds a separate `-guarded.img`.
+It retains the trial's early stock selection and OTA exclusion, but **can
+write settings and schedule another slot 1 boot**. Activation requires the
+production gate, `activate-guarded` confirmation and a blank private store.
+This is not a substitute for independent recovery. Do not use an older
+installer that reports it as a one-boot trial.
+
+On a cold boot it waits for USB commands with stock already selected.
+`guard stock` restarts into the factory app without deleting settings. A
+power cycle during a scheduled sleep boots the guarded console; another
+power cycle after stock selection returns to the factory app. Neither
+operation erases credentials.
+
+1. Run `python tools/f13_join.py --port "$PORT" --save-url "$URL"` on
+   a private terminal. Omit `--save-url` for a RAM-only join. The persistent
+   command `guard save <url>` accepts the same binary handshake as `join`,
+   but stores the WLAN credentials and server URL **unencrypted** in the
+   sector at `0x500000` after checking the packet. A readback checks the
+   write. Use only a trusted LAN, a trusted serial host and a network whose
+   credentials may remain on the frame. A torn write can require reprovisioning.
+2. `guard wakecheck` uses the saved settings for three panel-off probes:
+   now and after each of two 45-second sleeps. Only verified timer boots
+   advance the test. The sector at `0x501000` records progress. A successful
+   check ends at the console with stock selected. Check for `GUARD two wakes
+   passed` before continuing. An unexpected cold restart requires a fresh check.
+3. `guard install` in that same session requests a real display update. Only a
+   successful refresh and verified settings write permit the first scheduled
+   sleep. Automatic timer wakes use the server interval, bounded to 300–60,000 s.
+   Missing images and conversion delays keep the picture; failures retry in
+   30 minutes. A timer setup or suspend failure leaves stock selected or enters
+   recovery if that cannot be verified. Recheck `status` after an interruption.
+   Daily mode has no USB-awake override: a connected cable does not prevent sleep.
+
+The guarded path never writes the factory application or stock sysinfo. Its
+installer journal permits cleanup only of its own two settings sectors and
+journalled slot 1 data. Restore only after confirming a factory boot.
+
 The production build is `firmware/release/hokku-bigme_f13-<version>.img`.
 Keep all images out of deployed servers during bring-up. Record the exact image
 hash, not just the filename: builds include a timestamp. The factory loader

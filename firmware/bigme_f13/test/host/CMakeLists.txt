@@ -15,8 +15,9 @@ endif()
 # and its helpers as one translation unit, built as the Bigme F13, against the
 # shared SDK mocks (common/xr872/test/mocks). Trial variants do not link
 # the production refresh thread, network or persistent config.
-foreach(variant f13 f13_trial f13_watchdog f13_panel_guard f13_network_guard trial_join trial_fetch)
-    if(variant MATCHES "^trial_")
+foreach(variant f13 f13_trial f13_watchdog f13_panel_guard f13_network_guard
+                trial_join trial_fetch guarded_join guarded)
+    if(variant MATCHES "^(trial_|guarded)")
         add_executable(test_${variant} test_${variant}.c)
         target_compile_definitions(test_${variant} PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_NETWORK=1)
     else()
@@ -35,6 +36,9 @@ target_compile_definitions(test_f13_trial PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=
 target_compile_definitions(test_f13_watchdog PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_WATCHDOG=1)
 target_compile_definitions(test_f13_panel_guard PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_PANEL=1)
 target_compile_definitions(test_f13_network_guard PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_NETWORK=1)
+foreach(variant guarded guarded_join trial_fetch)
+    target_compile_definitions(test_${variant} PRIVATE HOKKU_GUARDED=1)
+endforeach()
 
 enable_testing()
 add_test(NAME f13       COMMAND test_f13)
@@ -45,6 +49,8 @@ add_test(NAME f13_panel_guard COMMAND test_f13_panel_guard)
 add_test(NAME f13_network_guard COMMAND test_f13_network_guard)
 add_test(NAME trial_join COMMAND test_trial_join)
 add_test(NAME trial_fetch COMMAND test_trial_fetch)
+add_test(NAME guarded_join COMMAND test_guarded_join)
+add_test(NAME guarded COMMAND test_guarded)
 
 # The F13 panel/LED/battery driver tests (simulated board), in the same ctest run.
 add_subdirectory(../panel panel)

@@ -14,8 +14,8 @@
 // NOT measured.
 #define HOKKU_RESCUE_WINDOW_COLD_MS  3000U
 #define HOKKU_RESCUE_WINDOW_WAKE_MS   150U
-// A trial image (HOKKU_TRIAL) never hibernates, and its first boot is the one
-// boot a host is watching: the window opens before the flash is even
+// Trials and the guarded build always use the long window, including when
+// testing timer wakes: the window opens before the flash is even
 // initialised, closer to power-up than a production image's, so it gets more
 // room for the CH340 to enumerate and the host to open the port. Its 16 s
 // watchdog leaves the rest of level0 and the SDK init ample time.

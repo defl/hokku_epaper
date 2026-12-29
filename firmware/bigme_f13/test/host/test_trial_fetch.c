@@ -1,4 +1,4 @@
-/* One console command, including the real CRC and sleep parser, against the
+/* One fetch, including the real CRC and sleep parser, against the
  * shared XR872 SDK mocks. Script the SDK calls whose trial behavior differs
  * from the production mock (single hop, exact EOS, header iteration). */
 #include <stdarg.h>
@@ -28,6 +28,10 @@ static struct {
     int ready, online, opens, closes, sent, reads, header_index, add_count;
     int fail_header, fail_close, fail_begin, fail_refresh;
     int begins, aborts, refreshes, active;
+#if HOKKU_GUARDED
+    int daily;
+    uint8_t bad_pixel;
+#endif
     unsigned streamed, header_mask, length;
     const char *url;
     char output[160];
@@ -60,9 +64,19 @@ int epd_begin_frame(void)
     return t.active;
 }
 
+static uint8_t raster_byte(unsigned offset)
+{
+#if HOKKU_GUARDED
+    static const uint8_t ink[] = {0x01, 0x23, 0x56, 0x65, 0x32, 0x10};
+    if (t.daily)
+        return ink[offset % sizeof(ink)];
+#endif
+    return (uint8_t)offset;
+}
+
 void epd_send_data(uint8_t byte)
 {
-    CHECK(t.active && t.streamed < EPD_IMAGE_BYTES && byte == (uint8_t)t.streamed);
+    CHECK(t.active && t.streamed < EPD_IMAGE_BYTES && byte == raster_byte(t.streamed));
     ++t.streamed;
 }
 
@@ -167,7 +181,11 @@ static int read_chunk(HTTPParameters *p, VOID *buf, UINT32 size, UINT32 *got)
     if (*got > 997)
         *got = 997; /* non-aligned partial reads */
     for (UINT32 i = 0; i < *got; ++i)
-        ((uint8_t *)buf)[i] = (uint8_t)(_mock_httpc_body_read + i);
+        ((uint8_t *)buf)[i] = raster_byte(_mock_httpc_body_read + i);
+#if HOKKU_GUARDED
+    if (t.bad_pixel && *got && *got == left)
+        ((uint8_t *)buf)[*got - 1] = t.bad_pixel;
+#endif
     _mock_httpc_body_read += *got;
     if (_mock_httpc_body_read < _mock_httpc_body_len ||
         (*got && (t.mode == SEPARATE_EOS || t.mode == LATE_ERROR)))
@@ -217,8 +235,9 @@ static void refused(const char *args, int display)
 
 static void test_arguments(void)
 {
+    CHECK(hokku_trial_url_valid(URL));
     const char *bad[] = {
-        "", "https://10.0.0.1/hokku/screen/", "http://host.invalid/hokku/screen/",
+        NULL, "", "https://10.0.0.1/hokku/screen/", "http://host.invalid/hokku/screen/",
         "http://127.0.0.1/hokku/screen/", "http://172.15.0.1/hokku/screen/",
         "http://172.32.0.1/hokku/screen/", "http://192.0.2.1/hokku/screen/",
         "http://10.0.0.256/hokku/screen/", "http://010.0.0.1/hokku/screen/",
@@ -229,6 +248,7 @@ static void test_arguments(void)
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         reset();
+        CHECK(!hokku_trial_url_valid(bad[i]));
         refused(bad[i], 0);
     }
     const char *bad_show[] = {URL, "1234567 " URL, "123456789 " URL, "1234567z " URL,
@@ -363,10 +383,157 @@ static void test_stream(void)
     aborted(SHOW);
 }
 
+#if HOKKU_GUARDED
+static void daily_reset(void)
+{
+    reset();
+    t.daily = 1;
+    _mock_httpc_headers[_mock_httpc_header_count++] = "Content-Type: application/octet-stream";
+}
+
+static void daily_result(int expected, unsigned expected_sleep)
+{
+    unsigned sleep_s = 123;
+    CHECK(hokku_guarded_fetch(URL, &sleep_s) == expected);
+    CHECK(sleep_s == expected_sleep);
+    CHECK(t.opens == 1 && t.sent == 1 && t.closes == 1 && !t.active);
+}
+
+static void daily_no_frame(int expected, unsigned expected_sleep)
+{
+    daily_result(expected, expected_sleep);
+    CHECK(!t.begins && !t.reads && !t.refreshes && !t.aborts);
+}
+
+static void test_daily_responses(void)
+{
+    unsigned sleep_s = 123;
+    daily_reset();
+    CHECK(hokku_guarded_fetch(NULL, &sleep_s) == -1 && !sleep_s && !t.opens);
+    CHECK(hokku_guarded_fetch("http://192.0.2.1/hokku/screen/", &sleep_s) == -1 && !t.opens);
+    t.online = 0;
+    CHECK(hokku_guarded_fetch(URL, &sleep_s) == -1 && !t.opens && !t.begins);
+    daily_reset();
+    _mock_httpc_request_result = HTTP_CLIENT_ERROR_SOCKET_TIME_OUT;
+    daily_no_frame(-1, 0);
+    daily_reset();
+    _mock_httpc_status = 302;
+    _mock_httpc_headers[_mock_httpc_header_count++] = "Location: http://host.invalid/";
+    daily_no_frame(-1, 60);
+    daily_reset();
+    _mock_httpc_status = 500;
+    daily_no_frame(-1, 60);
+    daily_reset();
+    _mock_httpc_status = 404;
+    _mock_httpc_header_count = 0;
+    daily_no_frame(1, 0);
+    daily_reset();
+    _mock_httpc_status = 503;
+    _mock_httpc_headers[0] = "Content-Length: 17";
+    _mock_httpc_headers[2] = "Content-Type: text/plain";
+    t.length = 17;
+    daily_no_frame(1, 60);
+    daily_reset();
+    _mock_httpc_status = 503;
+    t.fail_close = 1;
+    daily_no_frame(-1, 60);
+
+    daily_reset();
+    --_mock_httpc_header_count; /* no Content-Type */
+    daily_no_frame(-1, 60);
+    const char *bad_types[] = {
+        "Content-Type: image/png", "Content-Type: application/octet-streamjunk",
+        "Content-Type: application/octet-stream; charset=utf-8"
+    };
+    for (unsigned i = 0; i < sizeof(bad_types) / sizeof(bad_types[0]); ++i) {
+        daily_reset();
+        _mock_httpc_headers[2] = bad_types[i];
+        daily_no_frame(-1, 60);
+    }
+    const char *extra[] = {
+        "Content-Type: application/octet-stream", "X-Firmware-Update: 2.0.0",
+        "Transfer-Encoding: chunked", "Content-Length: 960000"
+    };
+    for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i) {
+        daily_reset();
+        _mock_httpc_headers[_mock_httpc_header_count++] = extra[i];
+        daily_no_frame(-1, 60);
+    }
+    daily_reset();
+    _mock_httpc_headers[1] = "X-Sleep-Seconds: 60junk";
+    daily_no_frame(-1, 0);
+    daily_reset();
+    _mock_httpc_headers[0] = "Content-Length: 959999";
+    t.length = EPD_IMAGE_BYTES - 1;
+    daily_no_frame(-1, 60);
+}
+
+static void daily_aborted(void)
+{
+    daily_result(-1, 60);
+    CHECK(t.begins == 1 && t.aborts == 1 && !t.refreshes);
+}
+
+static void test_daily_stream(void)
+{
+    daily_reset();
+    _mock_httpc_headers[1] = "X-Sleep-Seconds: 86400";
+    _mock_httpc_headers[2] = "content-type:\tapplication/octet-stream ";
+    daily_result(0, 86400);
+    CHECK(t.refreshes == 1 && !t.aborts);
+    daily_reset();
+    t.mode = SEPARATE_EOS;
+    _mock_httpc_headers[1] = _mock_httpc_headers[2];
+    --_mock_httpc_header_count; /* no sleep header */
+    daily_result(0, 0);
+    CHECK(t.refreshes == 1 && !t.aborts);
+    daily_reset();
+    t.fail_begin = 1;
+    daily_result(-1, 60);
+    CHECK(!t.reads && !t.refreshes && !t.aborts);
+    daily_reset();
+    t.fail_refresh = 1;
+    daily_result(-1, 60);
+    CHECK(t.refreshes == 1 && !t.aborts);
+    const uint8_t invalid[] = {0x40, 0x04, 0x70, 0x07, 0xf0, 0x0f};
+    for (unsigned i = 0; i < sizeof(invalid); ++i) {
+        daily_reset();
+        t.bad_pixel = invalid[i];
+        daily_aborted();
+        CHECK(t.streamed == EPD_IMAGE_BYTES - 1);
+    }
+    daily_reset();
+    --_mock_httpc_body_len;
+    daily_aborted();
+    daily_reset();
+    ++_mock_httpc_body_len;
+    daily_aborted();
+    daily_reset();
+    t.mode = TIMEOUT;
+    daily_aborted();
+    daily_reset();
+    t.mode = LATE_ERROR;
+    daily_aborted();
+    daily_reset();
+    t.fail_close = 1;
+    daily_aborted();
+    daily_reset();
+    t.mode = LOST_GUARD;
+    daily_aborted();
+    daily_reset();
+    t.mode = OFFLINE;
+    daily_aborted();
+}
+#endif
+
 int main(void)
 {
     test_arguments();
     test_responses();
     test_stream();
+#if HOKKU_GUARDED
+    test_daily_responses();
+    test_daily_stream();
+#endif
     return failures != 0;
 }

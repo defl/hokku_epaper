@@ -2,7 +2,8 @@ hokku-server (4.0.1~dev.101-1) unstable; urgency=medium
 
   * Add experimental Bigme F13 rendering, firmware selection and local
     backup-first setup. Distinguish the two Bigme boards before flashing.
-  * Keep all trials, including the RAM-only Wi-Fi diagnostic, out of packages.
+  * Exclude trial and guarded images from packages. Treat guarded activation
+    as persistent, with separate confirmation and private store checks.
 
  -- Thinkscape <270528+Thinkscape@users.noreply.github.com>  Tue, 29 Dec 2026 18:22:00 +1100
 

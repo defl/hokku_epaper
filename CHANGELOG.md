@@ -5,8 +5,9 @@
 ### Experimental
 
 - [Bigme F13](docs/screens/bigme_f13/README.md): 13.3" rendering, board firmware
-  1.2.4 and local USB tools for one verified stock layout. The watchdog,
-  USB panel and RAM-only Wi-Fi diagnostics are separate, non-shipping trials.
+  1.2.5 and local USB tools for one verified stock layout. The separate
+  guarded build keeps the factory slot, requires two successful timer wakes
+  before installation and has no OTA path. No trial or guarded build ships.
   Read the boot recovery limits first. No F13 flashing from the web UI.
 - Bigme F7 1.2.18 rejects trial and wrong-model OTA images, adds `status` to
   the serial console and no longer logs Wi-Fi names. The two Bigme models

@@ -16,8 +16,10 @@
 #define FETCH_IO_S    15U
 #define FETCH_TOTAL_S 120U
 
-/* Keep the SDK's session parameters and receive buffer off the console stack.
- * Only the synchronous console command uses them. */
+enum fetch_mode { FETCH_PROBE, FETCH_SHOW, FETCH_DAILY };
+
+/* Boot and console fetches are serialized. Keep the SDK's session parameters
+ * and receive buffer off both stacks. */
 static HTTPParameters params;
 static uint8_t chunk[1024];
 
@@ -38,10 +40,10 @@ static int decimal(const char **p, unsigned limit, unsigned *out)
 }
 
 /* Canonical dotted decimal only: no DNS, octal, userinfo or URL suffixes. */
-static int private_url(const char *s)
+int hokku_trial_url_valid(const char *s)
 {
     unsigned ip[4], port;
-    if (strncmp(s, "http://", 7) != 0)
+    if (!s || strncmp(s, "http://", 7) != 0)
         return 0;
     s += 7;
     for (unsigned i = 0; i < 4; ++i) {
@@ -104,7 +106,7 @@ static int field(char *name, char *line, UINT32 capacity)
     return found;
 }
 
-static int frame_headers(const HTTP_CLIENT *info, unsigned *sleep_s)
+static int sleep_header(unsigned *sleep_s)
 {
     char line[64];
     int found = field(HOKKU_HDR_SLEEP_SECONDS, line, sizeof(line));
@@ -115,6 +117,33 @@ static int frame_headers(const HTTP_CLIENT *info, unsigned *sleep_s)
         if (!*sleep_s)
             return 0;
     }
+    return 1;
+}
+
+#if HOKKU_GUARDED
+static int octet_stream(const char *s)
+{
+    static const char type[] = "application/octet-stream";
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    if (strncmp(s, type, sizeof(type) - 1))
+        return 0;
+    s += sizeof(type) - 1;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    return !*s;
+}
+
+/* F13 Spectra 6: black, white, yellow, red, blue, green = 0,1,2,3,5,6. */
+static int valid_ink(unsigned nibble)
+{
+    return nibble <= 6 && nibble != 4;
+}
+#endif
+
+static int frame_headers(const HTTP_CLIENT *info)
+{
+    char line[64];
     if (field("Transfer-Encoding", line, sizeof(line)) != 0 ||
         field("Content-Encoding", line, sizeof(line)) != 0 ||
         field("Content-Length", line, sizeof(line)) != 1)
@@ -143,14 +172,15 @@ static int request(HTTP_CLIENT *info)
            HTTPClientGetInfo(h, info) == HTTP_CLIENT_SUCCESS;
 }
 
-int hokku_trial_fetch(const char *args, int display)
+static int fetch(const char *args, enum fetch_mode mode, unsigned *sleep_s)
 {
     HTTP_CLIENT info;
     uint32_t expected = 0, received = 0, crc = 0;
-    unsigned status = 0, sleep_s = 0;
-    int started = 0, ok = 0;
+    unsigned status = 0;
+    int started = 0, result = -1;
 
-    if (!args || (display && !show_crc(&args, &expected)) || !private_url(args) ||
+    *sleep_s = 0;
+    if (!args || (mode == FETCH_SHOW && !show_crc(&args, &expected)) || !hokku_trial_url_valid(args) ||
         !hokku_trial_io_ready() || !hokku_trial_online())
         goto report;
 
@@ -164,9 +194,26 @@ int hokku_trial_fetch(const char *args, int display)
     if (!request(&info))
         goto close;
     status = info.HTTPStatusCode;
-    if (!frame_headers(&info, &sleep_s) || OS_GetTime() - start >= FETCH_TOTAL_S)
+    if (!sleep_header(sleep_s))
         goto close;
-    if (display) {
+#if HOKKU_GUARDED
+    if (mode == FETCH_DAILY) {
+        char line[64];
+        if (field(HOKKU_HDR_FW_UPDATE, line, sizeof(line)) != 0)
+            goto close;
+        /* KEEP has no image contract. Close without streaming its error page. */
+        if (status == 404 || status == 503) {
+            result = 1;
+            goto close;
+        }
+        if (status != 200 || field("Content-Type", line, sizeof(line)) != 1 ||
+            !octet_stream(line + sizeof("Content-Type")))
+            goto close;
+    }
+#endif
+    if (!frame_headers(&info) || OS_GetTime() - start >= FETCH_TOTAL_S)
+        goto close;
+    if (mode != FETCH_PROBE) {
         if (status != 200 || info.TotalResponseBodyLength != EPD_IMAGE_BYTES ||
             !hokku_trial_io_ready() || !hokku_trial_online() || !epd_begin_frame())
             goto close;
@@ -190,14 +237,23 @@ int hokku_trial_fetch(const char *args, int display)
         if ((rc != HTTP_CLIENT_SUCCESS && rc != HTTP_CLIENT_EOS) ||
             n > info.TotalResponseBodyLength - received || OS_GetTime() - start >= FETCH_TOTAL_S)
             break;
-        crc = frame_proto_crc32(crc, chunk, n);
+        if (mode != FETCH_DAILY)
+            crc = frame_proto_crc32(crc, chunk, n);
         received += n;
-        if (started)
-            for (UINT32 i = 0; i < n; ++i)
-                epd_send_data(chunk[i]);
+        if (started) {
+            for (UINT32 i = 0; i < n; ++i) {
+                uint8_t byte = chunk[i];
+#if HOKKU_GUARDED
+                if (mode == FETCH_DAILY && (!valid_ink(byte >> 4) || !valid_ink(byte & 15)))
+                    goto close;
+#endif
+                epd_send_data(byte);
+            }
+        }
         if (rc == HTTP_CLIENT_EOS) {
             status = info.HTTPStatusCode;
-            ok = status == 200 && received == EPD_IMAGE_BYTES && (!display || crc == expected);
+            if (status == 200 && received == EPD_IMAGE_BYTES && (mode != FETCH_SHOW || crc == expected))
+                result = 0;
             break;
         }
         if (!n)
@@ -206,21 +262,37 @@ int hokku_trial_fetch(const char *args, int display)
 close:
     if (HTTPC_close(&params) != HTTP_CLIENT_SUCCESS || OS_GetTime() - start >= FETCH_TOTAL_S) {
         status = 0;
-        ok = 0;
+        result = -1;
     }
 report:
-    printf("FETCH status=%u bytes=%u crc=%08x sleep=%u\r\n", status,
-           (unsigned)received, (unsigned)crc, sleep_s);
+    if (mode != FETCH_DAILY)
+        printf("FETCH status=%u bytes=%u crc=%08x sleep=%u\r\n", status,
+               (unsigned)received, (unsigned)crc, *sleep_s);
     if (started) {
-        if (ok && hokku_trial_io_ready() && hokku_trial_online())
-            ok = epd_refresh(); /* begin failure and both refresh outcomes park the panel */
+        if (result == 0 && hokku_trial_io_ready() && hokku_trial_online())
+            result = epd_refresh() ? 0 : -1; /* both outcomes park the panel */
         else {
             epd_abort_frame();
-            ok = 0;
+            result = -1;
         }
     }
-    if (display)
-        printf("SHOW %s\r\n", ok ? "REFRESHED" : "ABORTED");
-    return ok ? 0 : -1;
+    if (mode == FETCH_SHOW)
+        printf("SHOW %s\r\n", result == 0 ? "REFRESHED" : "ABORTED");
+    return result;
 }
+
+int hokku_trial_fetch(const char *args, int display)
+{
+    unsigned sleep_s;
+    return fetch(args, display ? FETCH_SHOW : FETCH_PROBE, &sleep_s);
+}
+
+#if HOKKU_GUARDED
+int hokku_guarded_fetch(const char *url, unsigned *sleep_s)
+{
+    if (!sleep_s)
+        return -1;
+    return fetch(url, FETCH_DAILY, sleep_s);
+}
+#endif
 #endif

@@ -26,8 +26,9 @@
  * verifies that by reading the boot cfg back, or enters the ROM download mode;
  * The default trial then offers `status` and `upgrade`. Separate bench
  * variants exercise watchdog expiry or an explicitly requested USB frame.
- * Only the network diagnostic brings up WLAN. No trial enables LEDs, OTA,
- * persistent settings or the automatic refresh thread.
+ * The network diagnostic uses volatile settings. Only its separately
+ * marked guarded variant can persist settings and schedule another boot.
+ * Neither runs the production application, LEDs or OTA.
  */
 
 #ifndef HOKKU_TRIAL
@@ -48,6 +49,9 @@
 #include "hokku_version.h" /* target: FIRMWARE_VERSION */
 #include "image_marker.h"
 #include "image_target.h"
+#if HOKKU_GUARDED
+#include "guarded.h"
+#endif
 #include "rescue.h"
 
 #if !HOKKU_TRIAL
@@ -121,8 +125,8 @@
  *                          started by a VERIFIED boot cfg, points the boot cfg
  *                          at slot 0, reads it back and only then disarms
  *                          ROM-on-reset; any failure enters the ROM download
- *                          mode. After that it writes NOTHING to flash and
- *                          starts no persistent config, state or OTA code.
+ *                          mode. Only the guarded installation can subsequently
+ *                          write settings and reselect slot 1 for a timer wake.
  *                          Default commands: `status` and `upgrade`.
  */
 #if HOKKU_BIGME_F13
@@ -1601,7 +1605,10 @@ void hokku_status_print(void)
 {
     printf("status: fw=%s model=%s image=%s %s\n", FIRMWARE_VERSION, SCREEN_MODEL,
            hokku_target_marker, hokku_trial_marker);
-#if HOKKU_TRIAL_NETWORK
+#if HOKKU_GUARDED
+    printf("status: slot=%d HOKKU_GUARDED:1; idle=%d ota=off\n",
+           (int)g_boot_seq, guarded_idle());
+#elif HOKKU_TRIAL_NETWORK
     printf("status: slot=%d trial: RAM network, never confirmed\n", (int)g_boot_seq);
 #elif HOKKU_TRIAL_PANEL
     printf("status: slot=%d trial: USB panel, never confirmed\n", (int)g_boot_seq);
@@ -1774,7 +1781,10 @@ int main(void)
     hokku_rescue_print("hokku: trial: waiting for guard timeout; stock selected\r\n");
     for (;;) { }   /* hardware timeout only: no feed, reset command or software reboot */
 #else
-#if HOKKU_TRIAL_NETWORK
+#if HOKKU_GUARDED
+    g_trial_ready = 1;
+    guarded_boot();
+#elif HOKKU_TRIAL_NETWORK
     g_trial_ready = 1;
     printf("hokku: trial: network diagnostic; RAM only, no automatic refresh\n");
 #elif HOKKU_TRIAL_PANEL

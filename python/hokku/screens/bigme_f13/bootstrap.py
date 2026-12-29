@@ -63,6 +63,7 @@ READ_BLOCK = 65536
 # sha256 of bin/xradio_v2/boot/xr872/boot_40M.bin in the CI-pinned SDK.
 LOADER_SHA256 = "c3eec2f7352ea1649b7be44efd88a930ac0f272da926a6e38b866094149e1f2d"
 TARGET = b"HOKKU_TARGET:bigme_f13;\0"
+GUARDED = b"HOKKU_GUARDED:1;"
 END = 0xFFFFFFFF
 # AWIH IDs, in boot-chain order. Stock also loads a PSRAM section.
 BOOT, APP, XIP, PSRAM = 0xA5FF5A00, 0xA5FE5A01, 0xA5FD5A02, 0xA5F65A09
@@ -165,8 +166,15 @@ def validate_image(image: bytes, *, trial: bool = False) -> None:
         or re.findall(rb"HOKKU_TRIAL:[0-9]+;\0", image) != [mode]
         or TARGET not in app
         or mode not in app
+        or (GUARDED in image and (not trial or GUARDED not in app))
     ):
         raise ValueError("Wrong board or build mode: expected a marked F13 image")
+
+
+def _image_mode(image: bytes) -> str:
+    if not image_is_trial(image):
+        return "production"
+    return "guarded" if GUARDED in image else "trial"
 
 
 def image_is_trial(image: bytes) -> bool:
@@ -500,7 +508,7 @@ def status(device: XR872Flasher, folder: Path, stock: bytes, report: Report = pr
 def _report_journal(state: dict, report: Report) -> None:
     stage = state["stage"]
     if stage:
-        mode = "trial" if stage["trial"] else "production"
+        mode = "guarded" if stage.get("guarded") else ("trial" if stage["trial"] else "production")
         report(
             f"Journal: {mode} image {stage['image'][:16]}… staged, "
             f"{len(stage['done'])}/{stage['sectors']} sectors verified"
@@ -525,11 +533,8 @@ def inspect(
     _report_journal(load_state(folder, stock), report)
     if image is None:
         return
-    trial = image_is_trial(image)
-    report(
-        f"Image: {'trial' if trial else 'production'} build, {len(image)} B, "
-        f"SHA-256 {hashlib.sha256(image).hexdigest()}"
-    )
+    mode = _image_mode(image)
+    report(f"Image: {mode} build, {len(image)} B, SHA-256 {hashlib.sha256(image).hexdigest()}")
     if sha256:
         require_artifact(image, sha256)
         report("Image matches --sha256")
@@ -556,7 +561,7 @@ def stage(
 
     Never touches the boot selection. Stops cleanly when *budget* seconds of
     writing have passed; run it again to continue."""
-    trial = image_is_trial(image)
+    mode = _image_mode(image)
     digest = require_artifact(image, sha256)
     state = load_state(folder, stock)
     selector = _identify(device, stock, report)
@@ -569,9 +574,17 @@ def stage(
             f"Slot 1 holds another staged image {st['image'][:16]}…: run restore first"
         )
     if st is None:
-        st = {"image": digest, "trial": trial, "sectors": count, "touched": [], "done": []}
+        st = {
+            "image": digest,
+            "trial": mode != "production",
+            "sectors": count,
+            "touched": [],
+            "done": [],
+        }
+        if mode == "guarded":
+            st["guarded"] = True
     done, touched = set(st["done"]), set(st["touched"])
-    report(f"Slot 1: {'trial' if trial else 'production'} image {len(image)} B, SHA-256 {digest}")
+    report(f"Slot 1: {mode} image {len(image)} B, SHA-256 {digest}")
     report(
         f"  write {len(chain)} B ({count} sectors) at {SLOT1_APP:#x}..{SLOT1_APP + len(chain):#x}; "
         f"header sector {SLOT1_APP:#x} last"
@@ -645,7 +658,7 @@ def activate(
     report: Report = print,
 ) -> bool:
     """Point the boot selection at a fully staged and re-verified slot 1."""
-    trial = image_is_trial(image)
+    mode = _image_mode(image)
     digest = require_artifact(image, sha256)
     state = load_state(folder, stock)
     st = state["stage"]
@@ -655,7 +668,8 @@ def activate(
         raise ValueError(
             f"Staging incomplete ({len(st['done'])}/{st['sectors']} sectors): run stage again"
         )
-    if not trial and not production_from_stock:
+    persistent = mode != "trial"
+    if persistent and not production_from_stock:
         raise ValueError(
             "Production activation from stock is a separate gate (--production-from-stock); "
             "prove a trial image first"
@@ -674,23 +688,24 @@ def activate(
     selector = _identify(device, stock, report)
     _require_slot0(selector_kind(selector, stock))
     chain = _chain(image)
-    mode = "trial" if trial else "production"
     report(
         f"Verify: loader {BL_SIZE} B at 0x0, stock slot 0 {MAX_IMAGE - BL_SIZE} B at {BL_SIZE:#x}"
     )
     report(f"Verify: {mode} candidate {len(chain)} B at {SLOT1_APP:#x}, SHA-256 {digest}")
     report(f"Then write: boot selection {OTA_SIZE} B at {OTA_ADDR:#x} -> slot 1 verified")
-    if trial:
+    if mode == "guarded":
+        report("Guarded: may persist Wi-Fi and schedule slot 1 timer wakes. No OTA.")
+    elif mode == "trial":
         report("The trial must select slot 0 again in its SRAM startup; a later reset boots stock.")
     else:
         report(
             f"Production confirms itself and uses {STORE_END - STORE} B at {STORE:#x} "
             "for config, state and Wi-Fi."
         )
-    if not confirm(proof) or not confirm("activate-trial" if trial else "activate-production"):
+    if not confirm(proof) or not confirm(f"activate-{mode}"):
         return False
     _verify_fallback(device, stock, report)
-    if not trial:
+    if persistent:
         _compare(device, STORE, stock[STORE:STORE_END], "Reserved production store", report)
     bad = _scan(device, SLOT1_APP, chain, "Candidate", report)
     if bad:
@@ -702,7 +717,7 @@ def activate(
         )
     _fresh_contact(device, selector)
     state["selector"] = "writing-slot1"
-    state["production"] = state["production"] or not trial
+    state["production"] = state["production"] or persistent
     _save_state(folder, state)
     _replace_sector(device, OTA_ADDR, build_fdcm(1).ljust(OTA_SIZE, b"\xff"))
     state["selector"] = "slot1"
@@ -790,6 +805,10 @@ def restore(
             "was activated from this journal; left as is"
         )
         in_store = []
+    if st and st.get("guarded") and any(a >= STORE + 2 * SEC for a in in_store):
+        raise ValueError(
+            "Unexpected data outside the guarded settings sectors; not erasing anything"
+        )
     plan += in_store
     runs: list[list[int]] = []
     for address in plan:
@@ -977,7 +996,7 @@ def enter_from_hokku(
     match = re.search(rb"status: fw=(\S+) model=\S+ image=HOKKU_TARGET:([a-z0-9_]+);", rx)
     if match is None or match.group(2) != b"bigme_f13":
         raise ValueError("No Hokku F13 status reply; not sending upgrade")
-    mode = "trial" if b"HOKKU_TRIAL:1;" in rx else "production"
+    mode = "guarded" if GUARDED in rx else ("trial" if b"HOKKU_TRIAL:1;" in rx else "production")
     report(f"Hokku F13 {match.group(1).decode('ascii', 'replace')} ({mode})")
     ser.write(b"upgrade\n")
     ser.flush()
