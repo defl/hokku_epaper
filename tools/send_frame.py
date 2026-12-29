@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Push ready-made panel frames to a Bigme F7 over the serial console.
+"""Push ready-made panel frames to a Hokku screen over its serial console.
 
 The device is a dumb pipe: it holds no patterns and no list. This tool decides
 what to display and uploads the exact bytes, so new test images never need a
@@ -13,7 +13,8 @@ glass on demand, with no dithering, no tonal chain, no WiFi and no server
 config in the loop. See ``docs/color_calibration.md``.
 
 Protocol is ``firmware/common/all/frame_proto.h``; the device side is
-``hokku_frame_receive()``, implemented per board in ``firmware/*/main.c``.
+``hokku_frame_receive()``, implemented in ``firmware/*/main.c`` on the ESP32
+boards and in ``firmware/common/xr872/hokku_app.c`` for the Bigme frames.
 The device announces its own frame size in the READY line, so this tool
 needs no per-model knowledge of geometry — pass ``--model`` only so the
 right dither palette and packing are used to BUILD the frame.
@@ -21,6 +22,9 @@ right dither palette and packing are used to BUILD the frame.
 Usage:
     # Cycle every ink, then the calibration target (the colour-cycle demo)
     python tools/send_frame.py --port COM9 --cycle
+
+    # Bigme F13: same XR872 console as the F7; the frame is 960,000 B
+    python tools/send_frame.py --port COM9 --model bigme_f13 --target
 
     # Send one specific frame
     python tools/send_frame.py --port COM9 --solid red
@@ -58,13 +62,26 @@ READY = "READY"
 DONE = "DONE"
 REFRESHED = "REFRESHED"
 
-# Only the CH340-bridged Bigme F7 actually honours this: on the ESP32-S3 the
+# Only the CH340-bridged Bigme frames actually honour this: on the ESP32-S3 the
 # console is native USB Serial/JTAG (a CDC device), where the baud setting is
 # negotiated away and throughput is bounded by USB, not by this number.
 # pyserial still requires a value, so one is given.
 BAUD = 115200
 # The panel update itself is ~30 s; allow generous headroom before giving up.
 REFRESH_TIMEOUT_S = 90.0
+# How long one chunk may take to be acknowledged. A 4 KiB chunk is ~0.36 s of
+# wire time at 115200 baud, and flush() only guarantees the bytes reached the
+# USB driver, not the far end of the CH340, so the ACK can legitimately arrive
+# well after the port's own short read timeout. Waiting on that read timeout
+# alone aborts healthy uploads; a dead device still fails within this bound.
+ACK_TIMEOUT_S = 5.0
+
+# Models running the shared XR872 Hokku console (firmware/common/xr872). Its
+# console lives only a few seconds per wake, so it has to be caught by polling
+# (``color_measure_f7.catch_console``) rather than opened once. The catch only
+# sends Hokku console text, never the stock firmware's packet protocol, so a
+# frame still on stock firmware is never asked to do anything.
+XR872_CONSOLE_MODELS = frozenset({"bigme_f7", "bigme_f13"})
 
 
 def solid_frame(display, ink: int) -> bytes:
@@ -101,6 +118,20 @@ def _read_line(s: serial.Serial, timeout_s: float) -> str:
             continue
         buf += b
     return ""
+
+
+def _read_ack(s: serial.Serial, timeout_s: float) -> bytes:
+    """Return the first byte the device sends within *timeout_s*, or b"" on timeout.
+
+    The port's own read timeout is left as the caller configured it; this just
+    keeps reading until something arrives or the deadline passes.
+    """
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        b = s.read(1)
+        if b:
+            return b
+    return b""
 
 
 def assert_interactive(s: serial.Serial, model: str, verbose: bool = True) -> bool:
@@ -154,9 +185,10 @@ def open_device(
 ) -> serial.Serial | None:
     """Open the device's console, by whatever means that board needs.
 
-    The two families differ in a way that matters here. The Bigme F7's console
-    lives only a few seconds per wake unless the unit is pinned awake, so it has
-    to be *caught* by polling — see ``color_measure_f7.catch_console``. The
+    The two families differ in a way that matters here. The XR872 Bigme frames'
+    console (F7 and F13, ``XR872_CONSOLE_MODELS``) lives only a few seconds per
+    wake unless the unit is pinned awake, so it has to be *caught* by polling —
+    see ``color_measure_f7.catch_console``. The
     ESP32-S3 boards hold a console for as long as USB is attached (it only runs
     in the USB_AWAKE regime), so a plain open is enough.
 
@@ -171,7 +203,7 @@ def open_device(
     bring-up) where letting the device go back to its own schedule afterwards is
     fine or even wanted.
     """
-    if model == "bigme_f7":
+    if model in XR872_CONSOLE_MODELS:
         from color_measure_f7 import catch_console  # noqa: PLC0415 — avoids a cycle
 
         s = catch_console(port, timeout_s)
@@ -235,11 +267,21 @@ def open_device(
     return None
 
 
-def send_frame(s: serial.Serial, data: bytes, label: str, verbose: bool = True) -> bool:
+def send_frame(
+    s: serial.Serial,
+    data: bytes,
+    label: str,
+    verbose: bool = True,
+    refresh_timeout_s: float = REFRESH_TIMEOUT_S,
+) -> bool:
     """Run one `frame` upload. Returns True once the panel reports REFRESHED."""
     expect_crc = zlib.crc32(data)
     if verbose:
-        print(f"  {label}: {len(data)} B, crc32=0x{expect_crc:08X}")
+        # 10 bits per byte on the wire (8N1). Only the CH340 frames are bound by
+        # it, but there an F13's 960,000 B frame is well over a minute of
+        # upload, so say so up front rather than look hung.
+        wire_s = len(data) * 10 / BAUD
+        print(f"  {label}: {len(data)} B, crc32=0x{expect_crc:08X} (~{wire_s:.0f}s at {BAUD})")
 
     s.reset_input_buffer()
     s.write(b"frame\r\n")
@@ -282,7 +324,7 @@ def send_frame(s: serial.Serial, data: bytes, label: str, verbose: bool = True) 
         s.flush()
         # Per-chunk ACK is the flow control: the RX FIFO is tiny and the panel is
         # fed a byte at a time, so an unthrottled blast would overrun the device.
-        ack = s.read(1)
+        ack = _read_ack(s, ACK_TIMEOUT_S)
         if ack != ACK:
             print(f"    ! no ACK after {sent} B (got {ack!r}) — aborted")
             return False
@@ -311,7 +353,7 @@ def send_frame(s: serial.Serial, data: bytes, label: str, verbose: bool = True) 
     # and REFRESHED, and hlog can interleave at any moment, so a one-shot read
     # reports failure for an upload that actually succeeded — the panel then gets
     # needlessly repainted by a retry.
-    deadline = time.monotonic() + REFRESH_TIMEOUT_S
+    deadline = time.monotonic() + refresh_timeout_s
     while time.monotonic() < deadline:
         line = _read_line(s, timeout_s=max(0.1, deadline - time.monotonic()))
         if line.startswith(REFRESHED):
@@ -324,7 +366,7 @@ def send_frame(s: serial.Serial, data: bytes, label: str, verbose: bool = True) 
         if line and verbose:
             print(f"    (device: {line})")
     else:
-        print(f"    ! no REFRESHED within {REFRESH_TIMEOUT_S:.0f}s")
+        print(f"    ! no REFRESHED within {refresh_timeout_s:.0f}s")
         return False
     return True
 
@@ -333,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--port", default="COM9", help="serial port of the F7 console")
+    ap.add_argument("--port", default="COM9", help="serial port of the screen's console")
     ap.add_argument("--model", default="bigme_f7", choices=sorted(DISPLAY_REGISTRY))
     ap.add_argument(
         "--console-timeout",
@@ -349,6 +391,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--target", action="store_true", help="the calibration target")
     g.add_argument("--bin", type=Path, help="send a raw panel .bin as-is")
     ap.add_argument("--repeat", type=int, default=1, help="repeat the whole sequence N times")
+    ap.add_argument(
+        "--refresh-timeout",
+        type=float,
+        default=REFRESH_TIMEOUT_S,
+        help="seconds to wait for REFRESHED after the upload is verified",
+    )
     ap.add_argument(
         "--no-interactive",
         action="store_true",
@@ -403,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"--- lap {lap + 1}/{args.repeat} ---")
             for i, (name, data) in enumerate(frames, 1):
                 print(f"[{i}/{len(frames)}] {name}")
-                if send_frame(s, data, name):
+                if send_frame(s, data, name, refresh_timeout_s=args.refresh_timeout):
                     ok += 1
                 else:
                     fail += 1

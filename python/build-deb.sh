@@ -21,8 +21,11 @@ fi
 # Clean the staging dir so stale versions from a previous build aren't shipped.
 rm -rf "$PKG_DIR/firmware/release"
 mkdir -p "$PKG_DIR/firmware/release"
-# Bundle every built variant: the ESP32 .bin (required) plus any Bigme F7 .img.
-cp "$FW_SRC_DIR"/hokku-* "$PKG_DIR/firmware/release/"
+# F13 is bench-only: don't offer it as a bundled update to real devices.
+for image in "$FW_SRC_DIR"/hokku-*; do
+    case "${image##*/}" in hokku-bigme_f13-*) continue ;; esac
+    cp "$image" "$PKG_DIR/firmware/release/"
+done
 
 # Stage the default placeholder image the same way — debian/install can only
 # reference paths inside the source tree (python/), not the repo root.

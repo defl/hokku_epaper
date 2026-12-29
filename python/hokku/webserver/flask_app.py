@@ -192,6 +192,10 @@ _preview_slots = threading.BoundedSemaphore(PREVIEW_MAX_CONCURRENT)
 _PREVIEW_MAX_SIDE_PX = 800
 _PREVIEW_MIN_SIDE_PX = 200
 
+# Models that enumerate as the CH340 bridge 1A86:7523. The USB id alone cannot
+# tell them apart, so a scan reports every candidate and the operator chooses.
+_BIGME_CH340_MODELS = ("bigme_f7", "bigme_f13")
+
 # Upper byte-bounds on the USB-flash config string fields (in addition to the
 # 64-byte screen_name cap enforced inline). SSID: 802.11 max; PSK: WPA2 max; URL:
 # the firmware's server-URL buffer. Rejected with 400 before the NVS generator.
@@ -480,7 +484,9 @@ def create_app(
         The model is taken from the ``?model=`` query param (or the
         ``X-Screen-Model`` header). The device streams this straight into its
         inactive OTA slot — the byte format is per-model (huessen: sliced ESP
-        app; bigme_f7: the full AWIH image, verbatim).
+        app; Bigme F7/F13: the full AWIH image, verbatim). XR872 images are
+        validated for the requested model before they are served, so an F7
+        image is never sent to an F13 or the other way round.
 
         Back-compat: existing huessen devices fetch this with no model param, so
         an absent model defaults to the huessen reference model."""
@@ -1550,17 +1556,21 @@ def create_app(
             if d.get("is_esp32"):
                 screen = esp32_screen(d.get("model")) or huessen_epf1301
                 state.flash_jobs.arm_deferred_boot(screen, [d["port"]])
-        # Classify non-ESP32 ports the UI knows how to guide: a CH340 bridge
-        # (1A86:7523, not the E1004's CH340K 1A86:7522) is a Bigme F7 (XR872), which is USB-flashed by a different (vendor-tool)
-        # procedure, not esptool — so the UI shows F7 guidance instead of the
-        # generic "not an ESP32-S3" warning.
+        # Classify non-ESP32 ports the UI knows how to guide. A CH340 bridge
+        # (1A86:7523, not the E1004's CH340K 1A86:7522) is a Bigme XR872 frame:
+        # the F7 and the F13 both use it, so the USB id cannot tell them apart
+        # and the scan never sends anything to these ports to find out. The UI
+        # makes the operator choose the model; the F7 flash job then refuses a
+        # frame whose stock firmware says it is anything else.
         #
         # is_usb distinguishes a plausible screen (any USB serial device, which
         # has a VID) from the host's own on-board UARTs (e.g. the Pi's
         # /dev/ttyS0, /dev/ttyAMA0 — no VID). A screen is always USB-attached, so
         # the UI groups the non-USB host ports away as "not a screen".
         for d in devices:
-            d["is_bigme_f7"] = (d.get("vid"), d.get("pid")) == (0x1A86, 0x7523)
+            is_bigme = (d.get("vid"), d.get("pid")) == (0x1A86, 0x7523)
+            d["is_bigme_ch340"] = is_bigme
+            d["bigme_candidates"] = list(_BIGME_CH340_MODELS) if is_bigme else []
             d["is_usb"] = d.get("vid") is not None
         return jsonify({"devices": devices, "busy": False})
 
@@ -1693,10 +1703,30 @@ def create_app(
     def api_flash_start_f7():
         """Bootstrap a fresh Bigme F7 (XR872) into Hokku firmware over USB.
 
-        Catches the mask-BROM (the operator power-cycles with a USB replug + power
-        press) and writes the inactive A/B slot via the same validated ``flash_slot`` —
-        bootloader and running slot untouched. Optional Wi-Fi/name/server provisioning
-        follows. Progress polls the shared ``/flash/status``."""
+        Requires ``"confirm_model": "bigme_f7"``: the F7 and F13 share a USB id, so
+        the operator must positively state the frame is an F7. The job first asks
+        the frame for its stock identity and aborts, writing nothing, if it says
+        it is another model. It then catches the mask-BROM (the operator
+        power-cycles with a USB replug + power press) and writes the inactive A/B
+        slot via the same validated ``flash_slot`` — bootloader and running slot
+        untouched. Optional Wi-Fi/name/server provisioning follows. Progress polls
+        the shared ``/flash/status``.
+
+        There is no web route that writes a Bigme F13; it is installed with
+        ``python tools/f13_setup.py`` on the host it is attached to."""
+        body = request.get_json(silent=True) or {}
+        confirm_model = body.get("confirm_model")
+        if confirm_model == "bigme_f13":
+            return jsonify(
+                {
+                    "error": "a Bigme F13 cannot be flashed from the web UI; see "
+                    "`python tools/f13_setup.py --help` for local backup and inspection"
+                }
+            ), 400
+        if confirm_model != "bigme_f7":
+            return jsonify(
+                {"error": "confirm that this frame is a Bigme F7 (confirm_model: bigme_f7)"}
+            ), 400
         if not bigme_bootstrap.tooling_available():
             logger.error("F7 bootstrap requested but tools/ flash primitives are absent")
             return jsonify({"error": "Bigme F7 flash tooling is not available on this server"}), 503
@@ -1704,8 +1734,12 @@ def create_app(
         if image is None:
             logger.error("F7 bootstrap requested but no Bigme F7 firmware image is present")
             return jsonify({"error": "no Bigme F7 firmware on this server"}), 503
+        # effective_file only lists validated images, but the file can change
+        # after listing; re-check it right before the job starts.
+        if not firmware_registry.validate_firmware_content("bigme_f7", image):
+            logger.error("F7 bootstrap refused: %s is not a valid Bigme F7 image", image.name)
+            return jsonify({"error": f"{image.name} is not a valid Bigme F7 image"}), 409
 
-        body = request.get_json(silent=True) or {}
         port = (body.get("port") or "").strip()
         if not port:
             return jsonify({"error": "port is required"}), 400

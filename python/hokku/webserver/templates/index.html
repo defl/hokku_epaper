@@ -1052,10 +1052,55 @@
       </div>
     </div>
 
+    <div id="flash-bigme-choose" hidden>
+      <div class="flash-note">
+        This is a <strong>Bigme frame</strong> on a CH340 USB bridge. The Bigme F7 and
+        F13 use the same bridge, so the USB id cannot tell them apart and the scan does
+        not query the frame. Check the label on the back and choose the model.
+      </div>
+      <div class="config-row">
+        <label>Which frame is this?</label>
+        <select id="flash-bigme-model" onchange="onFlashBigmeModelChange()">
+          <option value="">— choose the model —</option>
+          <option value="bigme_f7">Bigme F7</option>
+          <option value="bigme_f13">Bigme F13</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="flash-f13-guide" hidden>
+      <div class="flash-note">
+        <strong>Bigme F13 — no install from the web UI.</strong> This port is
+        experimental. Keep the factory firmware until you can recover the frame
+        without a working app. A backup alone cannot recover a boot loop.
+      </div>
+      <ol class="flash-f7-steps">
+        <li>On the computer the F13 is plugged into, in a Hokku checkout, run
+            <code>python tools/f13_setup.py --help</code> and read every step before
+            writing anything.</li>
+        <li>Write nothing until all of these are true:
+          <ul>
+            <li>a full backup of this unit's stock flash has been read back and is
+                stored off the frame;</li>
+            <li>you have proven you can restore that backup on this unit (the
+                rescue path);</li>
+            <li>a dry run has listed every flash region the install would write,
+                and you have checked it.</li>
+          </ul></li>
+        <li>Stop after backup and inspection. Read the F13 recovery notes in
+            <code>docs/screens/bigme_f13/</code> before attempting a trial.</li>
+      </ol>
+      <div class="flash-note" id="flash-f13-firmware" style="font-size:0.82em;"></div>
+      <div class="flash-note" style="font-size:0.82em;">
+        Never use the F7 bootstrap on an F13: the two share the USB id but not the
+        firmware.
+      </div>
+    </div>
+
     <div id="flash-f7-form" hidden>
       <div class="flash-note">
-        <strong>Bigme F7 (XR872).</strong> Installs Hokku firmware into slot 0 (the
-        bootloader and OEM backup slot are left untouched). A unit that
+        <strong>Bigme F7 (XR872).</strong> Installs Hokku firmware into the
+        inactive slot, preserving the bootloader and the other slot. A unit that
         <em>already runs Hokku firmware</em> enters update mode on its own — no
         touching needed. Only a <em>stock</em> unit needs the manual replug+press.
         Fill in Wi-Fi below and it's written for you after the flash.
@@ -1098,7 +1143,17 @@
         </div>
       </div>
       <div class="config-row">
-        <button type="button" class="btn btn-primary" id="flash-f7-go-btn" onclick="startF7Flash()">Bootstrap F7</button>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:normal;">
+          <input type="checkbox" id="flash-f7-confirm" onchange="onF7ConfirmChange()">
+          <span>I have checked the label: this frame is a <strong>Bigme F7</strong>, not an F13.</span>
+        </label>
+      </div>
+      <div class="flash-note" style="font-size:0.82em;">
+        Before writing, the server asks a frame on stock firmware which model it is
+        and stops, without writing anything, if it is not an F7.
+      </div>
+      <div class="config-row">
+        <button type="button" class="btn btn-primary" id="flash-f7-go-btn" onclick="startF7Flash()" disabled>Bootstrap F7</button>
         <button type="button" class="btn btn-secondary" id="flash-f7-cancel-btn" onclick="cancelF7Flash()" hidden>Cancel</button>
         <span id="flash-f7-status" class="flash-status"></span>
       </div>
@@ -1429,6 +1484,7 @@ const FW_MODEL_LABELS = {
   huessen_epf1301: 'Huessen EPF1301',
   seeedstudio_e1004: 'Seeed reTerminal E1004',
   bigme_f7: 'Bigme F7',
+  bigme_f13: 'Bigme F13',
 };
 let firmwareLibraryLoaded = false;
 let firmwareRepo = '';
@@ -2493,7 +2549,7 @@ function flashModelName(model) {
 }
 
 function flashDeviceLabel(d) {
-  if (d.is_bigme_f7) return `${d.port} — Bigme F7 (XR872)`;
+  if (d.is_bigme_ch340) return `${d.port} — Bigme F7 or F13 (choose the model)`;
   if (d.is_esp32) {
     let s = `${d.port} — ${flashModelName(d.model) || 'ESP32-S3 screen'}`;
     if (d.flash_read_ok === false) s += ' · flash unreadable';
@@ -2527,10 +2583,10 @@ async function scanFlashDevices() {
     flashDevices = data.devices || [];
     sel.innerHTML = '';
     // A screen is always USB-attached. Split the scan into things you can flash
-    // (recognised ESP32/F7), other USB serial gadgets, and the host's own
+    // (recognised ESP32/Bigme), other USB serial gadgets, and the host's own
     // on-board UARTs (no VID) — which can never be a screen.
-    const flashable = flashDevices.filter(d => d.is_esp32 || d.is_bigme_f7);
-    const usbOther  = flashDevices.filter(d => d.is_usb && !d.is_esp32 && !d.is_bigme_f7);
+    const flashable = flashDevices.filter(d => d.is_esp32 || d.is_bigme_ch340);
+    const usbOther  = flashDevices.filter(d => d.is_usb && !d.is_esp32 && !d.is_bigme_ch340);
     const hostPorts = flashDevices.filter(d => !d.is_usb);
 
     if (!flashDevices.length) {
@@ -2578,16 +2634,20 @@ function onFlashDeviceChange() {
   const note = document.getElementById('flash-device-note');
   const port = sel.value;
   const dev = flashDevices.find(d => d.port === port);
-  const f7form = document.getElementById('flash-f7-form');
+  const choose = document.getElementById('flash-bigme-choose');
   form.hidden = !port;
-  if (f7form) f7form.hidden = true;
+  choose.hidden = true;
+  showBigmeForm('');
   if (!port || !dev) { note.textContent = ''; return; }
 
-  if (dev.is_bigme_f7) {
-    // The F7 (XR872) uses the BROM-catch bootstrap, not the ESP32/esptool form.
+  if (dev.is_bigme_ch340) {
+    // F7 or F13: the USB id is shared, so the operator picks the model. Every
+    // new selection starts unchosen, so a previous choice never carries over to
+    // another frame.
     form.hidden = true;
-    if (f7form) f7form.hidden = false;
-    note.textContent = 'Bigme F7 (XR872) detected — bootstrap it below.';
+    choose.hidden = false;
+    document.getElementById('flash-bigme-model').value = '';
+    note.textContent = 'Bigme frame (CH340) — choose the model below.';
     return;
   }
   if (!dev.is_esp32) {
@@ -2656,6 +2716,34 @@ function toggleFlashSecondWifi() {
   const body = document.getElementById('flash-second-body');
   const open = body.classList.toggle('open');
   toggle.classList.toggle('open', open);
+}
+
+// Show the F7 bootstrap form, the F13 guidance, or neither ('').
+function showBigmeForm(model) {
+  const f7form = document.getElementById('flash-f7-form');
+  const f13guide = document.getElementById('flash-f13-guide');
+  const confirm = document.getElementById('flash-f7-confirm');
+  f7form.hidden = model !== 'bigme_f7';
+  f13guide.hidden = model !== 'bigme_f13';
+  // The F7 confirmation is per frame: re-ask whenever the form is shown again.
+  confirm.checked = false;
+  onF7ConfirmChange();
+  if (model === 'bigme_f13') {
+    const v = lastBundledFirmwareVersions.bigme_f13;
+    document.getElementById('flash-f13-firmware').textContent = v
+      ? `This server's F13 firmware: hokku-bigme_f13-${v}.img (from the firmware library).`
+      : 'No F13 firmware is installed on this server.';
+  }
+}
+
+function onFlashBigmeModelChange() {
+  showBigmeForm(document.getElementById('flash-bigme-model').value);
+}
+
+function onF7ConfirmChange() {
+  const go = document.getElementById('flash-f7-go-btn');
+  // Never re-enable the button while a bootstrap is running.
+  if (go && !flashPollTimer) go.disabled = !document.getElementById('flash-f7-confirm').checked;
 }
 
 function toggleF7ManualSteps() {
@@ -2752,9 +2840,11 @@ function setF7Status(msg, cls) {
 function setF7Busy(busy) {
   const go = document.getElementById('flash-f7-go-btn');
   const cancel = document.getElementById('flash-f7-cancel-btn');
-  if (go) { go.disabled = busy; go.textContent = busy ? 'Bootstrapping…' : 'Bootstrap F7'; }
+  const confirmed = document.getElementById('flash-f7-confirm').checked;
+  if (go) { go.disabled = busy || !confirmed; go.textContent = busy ? 'Bootstrapping…' : 'Bootstrap F7'; }
   if (cancel) cancel.hidden = !busy;
-  ['flash-device', 'flash-scan-btn', 'flash-f7-ssid', 'flash-f7-pass', 'flash-f7-name'].forEach(id => {
+  ['flash-device', 'flash-scan-btn', 'flash-bigme-model', 'flash-f7-confirm',
+   'flash-f7-ssid', 'flash-f7-pass', 'flash-f7-name'].forEach(id => {
     const el = document.getElementById(id); if (el) el.disabled = busy;
   });
 }
@@ -2762,6 +2852,10 @@ function setF7Busy(busy) {
 async function startF7Flash() {
   const port = document.getElementById('flash-device').value;
   if (!port) { showToast('Select a device first'); return; }
+  if (document.getElementById('flash-bigme-model').value !== 'bigme_f7'
+      || !document.getElementById('flash-f7-confirm').checked) {
+    showToast('Confirm that this frame is a Bigme F7 first'); return;
+  }
   const ssid = document.getElementById('flash-f7-ssid').value.trim();
   const psk = document.getElementById('flash-f7-pass').value;
   const name = document.getElementById('flash-f7-name').value.trim();
@@ -2771,6 +2865,7 @@ async function startF7Flash() {
   }
   const body = {
     port,
+    confirm_model: 'bigme_f7',
     wifi_ssid1: ssid,
     wifi_pass1: psk,
     screen_name: name,

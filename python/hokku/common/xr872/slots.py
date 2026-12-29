@@ -26,7 +26,7 @@ Safety (see the A/B rollback design notes):
     whatever cfg said before (the untouched other slot). USB BROM restore is the backstop.
   * Never erases the bootloader block, the other slot, or the 0x300000+ partitions.
 
-The image itself is slot-agnostic: firmware/bigme_f7/main.c derives its XIP bias as
+The image itself is slot-agnostic: firmware/common/xr872/hokku_app.c derives its XIP bias as
 0x13040 + boot_seq * 0x179000 at runtime, so the same bytes boot from either slot.
 
 Usage (both drive this module; they differ only in how they enter BROM):
@@ -159,8 +159,13 @@ def flash_slot(f, img, slot=0, reboot=False, allow_active_slot=False):
     if end > limit:
         die(f"app-chain too big for slot {slot}: ends 0x{end:x} >= 0x{limit:x}")
 
-    if f.get_flash_id() is None:
-        die("BROM sync but GetFlashId failed")
+    # F13 and F7 share a USB bridge and A/B addresses. Even a sleeping F13
+    # caught without an OEM identity reply must never take the F7 write path.
+    jedec = f.get_flash_jedec()
+    if not jedec or jedec[2] != 0x16:
+        die("F7 requires a confirmed 4 MiB flash; refusing unknown or incompatible device")
+    if b"HOKKU_TARGET:bigme_f13;" in app_chain or b"HOKKU_TRIAL:1;" in app_chain:
+        die("An F13 or trial image cannot be written to an F7")
 
     # --- A/B pre-flight: which slot would the bootloader launch right now? ---
     active_seq = read_active_slot(f)

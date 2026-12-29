@@ -6,7 +6,7 @@ Protocol reverse-engineered from the phoenixMC Linux ELF binary (x86-64).
 Full command set:
   identify  — sync and print flash ID
   read      — read arbitrary flash range to file
-  dump      — dump entire 8 MB flash
+  dump      — dump the F7's 4 MiB flash (for F13 use tools/f13_setup.py)
   erase     — erase one flash sector
   reboot    — trigger firmware SysReboot (must already be in BROM mode)
 
@@ -334,7 +334,7 @@ class XR872Flasher:
 
     def _ack_ok(self, resp: Optional[bytes]) -> bool:
         """Return True if resp is a valid success response (BROM magic, status 0)."""
-        if not resp or len(resp) < 5:
+        if not resp or len(resp) != RESP_HDR_LEN:
             return False
         if resp[0:4] != BROM_MAGIC:
             self._log(f"bad magic: {resp[0:4].hex()}")
@@ -346,12 +346,20 @@ class XR872Flasher:
 
     # ── Public API ─────────────────────────────────────────────────────────
 
-    def get_flash_id(self) -> Optional[int]:
-        """Return flash manufacturer ID byte (at response[5]) or None."""
+    def get_flash_jedec(self) -> bytes | None:
+        """Read the JEDEC triplet. The 12-byte ACK is followed by a padded ID."""
         resp = self._send_cmd(frame_getflashid())
-        if not self._ack_ok(resp) or resp is None:
+        if resp is None or not self._ack_ok(resp) or int.from_bytes(resp[8:12], "big") != 4:
             return None
-        return resp[5]
+        payload = self._read_exact(4)
+        if len(payload) != 4 or payload[3] != 0 or payload[0] in (0, 255):
+            return None
+        return payload[:3]
+
+    def get_flash_id(self) -> Optional[int]:
+        """Manufacturer byte of the flash ID, not byte 5 of the BROM ACK."""
+        jedec = self.get_flash_jedec()
+        return jedec[0] if jedec else None
 
     def sys_reboot(self) -> bool:
         return self._ack_ok(self._send_cmd(frame_sysreboot()))
@@ -422,11 +430,11 @@ class XR872Flasher:
             return False
         print("  Sync OK")
 
-        flash_id = self.get_flash_id()
-        if flash_id is None:
-            print("ERROR: GetFlashId failed")
+        jedec = self.get_flash_jedec()
+        if not jedec or jedec[2] != 0x16:
+            print("ERROR: this CLI requires a 4 MiB F7. For F13 use tools/f13_setup.py.")
             return False
-        print(f"  Flash manufacturer ID: 0x{flash_id:02X}")
+        print(f"  Flash JEDEC ID: {jedec.hex()}")
 
         if fast and self.ser.baudrate != FAST_BAUD:
             print(f"  Switching to {FAST_BAUD} baud...")
@@ -546,7 +554,7 @@ def cmd_dump(args) -> int:
         if not f.connect():
             return 1
 
-        outfile = args.output or "flash_full_8mb.bin"
+        outfile = args.output or "flash_full_4mb.bin"
         print(f"Dumping {FLASH_SIZE // 1024 // 1024} MB flash to {outfile}...")
 
         with open(outfile, "wb") as fh:

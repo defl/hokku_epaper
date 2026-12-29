@@ -73,6 +73,7 @@ from hokku.screens.registry import DISPLAY_REGISTRY
 # pixel aspect ratio; absent here just means the manifest omits the mm fields.
 PANEL_DIAGONAL_INCH: dict[str, float] = {
     "bigme_f7": 7.3,
+    "bigme_f13": 13.3,
     "huessen_epf1301": 13.3,
     "seeedstudio_e1004": 13.3,
 }

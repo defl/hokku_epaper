@@ -128,8 +128,9 @@ def main() -> int:
         return _die("could not enter BROM (keep the device awake; is it running our fw?)")
 
     with f:
-        if f.get_flash_id() is None:
-            return _die("BROM sync but GetFlashId failed")
+        jedec = f.get_flash_jedec()
+        if not jedec or jedec[2] != 0x16:
+            return _die("This restore requires a 4 MiB F7. Never use it on an F13.")
         print("reading current 4 MB flash (~5-6 min @115200)...")
         cur = read_flash(f, FLASH_SIZE)
 

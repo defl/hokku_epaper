@@ -25,6 +25,7 @@ import pytest
 
 from hokku.screens import bigme_f7, huessen_epf1301, seeedstudio_e1004
 from hokku.screens.bigme_f7 import firmware as bigme_f7_firmware
+from hokku.screens.bigme_f13 import firmware as bigme_f13_firmware
 from hokku.screens.huessen_epf1301.constants import APP_OFFSET
 from hokku.webserver import flashing
 from hokku.webserver import flask_app as flask_app_mod
@@ -531,16 +532,29 @@ def test_firmware_bin_404_when_absent(app_config, tmp_path, monkeypatch):
 def test_firmware_bin_model_aware_dispatch(app_config, tmp_path, monkeypatch):
     monkeypatch.setattr(huessen_epf1301, "release_app_image", lambda *a, **k: b"HUESSEN")
     monkeypatch.setattr(seeedstudio_e1004, "release_app_image", lambda *a, **k: b"SEEED_IMG")
-    monkeypatch.setattr(bigme_f7, "release_app_image", lambda *a, **k: b"BIGME_IMG")
+    f7_img = tmp_path / "hokku-bigme_f7-1.0.0.img"
+    f7_img.write_bytes(b"AWIH" + b"BIGME_IMG")
+    monkeypatch.setattr(bigme_f7, "firmware_image_file", lambda: f7_img)
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
     client = _client(_bare_state(app_config), tmp_path)
     # No model -> huessen (back-compat); explicit model -> that model's bytes.
     assert client.get("/hokku/firmware.bin").data == b"HUESSEN"
     assert client.get("/hokku/firmware.bin?model=seeedstudio_e1004").data == b"SEEED_IMG"
-    assert client.get("/hokku/firmware.bin?model=bigme_f7").data == b"BIGME_IMG"
+    assert client.get("/hokku/firmware.bin?model=bigme_f7").data == b"AWIHBIGME_IMG"
     assert (
         client.get("/hokku/firmware.bin", headers={"X-Screen-Model": "bigme_f7"}).data
-        == b"BIGME_IMG"
+        == b"AWIHBIGME_IMG"
     )
+    # No F13 build on this server: an F13 gets nothing, never the F7 image.
+    assert client.get("/hokku/firmware.bin?model=bigme_f13").status_code == 404
+
+
+def test_firmware_bin_refuses_an_f13_build_named_as_f7(app_config, tmp_path, monkeypatch):
+    f13_as_f7 = tmp_path / "hokku-bigme_f7-1.0.0.img"
+    f13_as_f7.write_bytes(b"AWIH" + b"\x00" * 16 + b"HOKKU_TARGET:bigme_f13;\x00")
+    monkeypatch.setattr(bigme_f7, "firmware_image_file", lambda: f13_as_f7)
+    client = _client(_bare_state(app_config), tmp_path)
+    assert client.get("/hokku/firmware.bin?model=bigme_f7").status_code == 404
 
 
 def test_firmware_bin_unknown_model_404(app_config, tmp_path):
@@ -592,16 +606,19 @@ def test_status_reports_per_model_firmware_versions(app_config, tmp_path, monkey
     monkeypatch.setattr(huessen_epf1301, "bundled_firmware_version", lambda *a, **k: "1.2.9")
     monkeypatch.setattr(seeedstudio_e1004, "bundled_firmware_version", lambda *a, **k: "1.2.0")
     monkeypatch.setattr(bigme_f7, "bundled_firmware_version", lambda *a, **k: "1.0.0")
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "0.1.0")
     client = _client(_bare_state(app_config), tmp_path)
     body = client.get("/hokku/api/status").get_json()
     assert body["bundled_firmware_versions"] == {
         "huessen_epf1301": "1.2.9",
         "seeedstudio_e1004": "1.2.0",
         "bigme_f7": "1.0.0",
+        "bigme_f13": "0.1.0",
     }
 
 
-def test_flash_devices_classifies_bigme_f7(app_config, tmp_path, monkeypatch):
+def test_flash_devices_reports_ch340_as_ambiguous_bigme(app_config, tmp_path, monkeypatch):
     # firmware must be present so the /flash/devices route doesn't 503.
     fw = tmp_path / "hokku-huessen_epf1301-1.2.9.bin"
     fw.write_bytes(b"\x00" * (APP_OFFSET + 256))
@@ -637,9 +654,14 @@ def test_flash_devices_classifies_bigme_f7(app_config, tmp_path, monkeypatch):
     )
     client = _client(_bare_state(app_config), tmp_path)
     devs = {d["port"]: d for d in client.get("/hokku/api/flash/devices").get_json()["devices"]}
-    assert devs["COM7"]["is_bigme_f7"] is True  # CH340 -> Bigme F7
-    assert devs["COM3"]["is_bigme_f7"] is False  # ESP32-S3 -> not F7
-    assert devs["COM12"]["is_bigme_f7"] is False  # E1004's CH340K -> not F7
+    # CH340 1A86:7523 is shared by the F7 and F13: reported as a Bigme frame with
+    # both candidates, never as one specific model.
+    assert devs["COM7"]["is_bigme_ch340"] is True
+    assert devs["COM7"]["bigme_candidates"] == ["bigme_f7", "bigme_f13"]
+    assert "is_bigme_f7" not in devs["COM7"]
+    assert devs["COM3"]["is_bigme_ch340"] is False  # ESP32-S3
+    assert devs["COM12"]["is_bigme_ch340"] is False  # E1004's CH340K
+    assert devs["COM12"]["bigme_candidates"] == []
 
 
 def test_flash_devices_scan_recognises_every_esp32_model(app_config, tmp_path, monkeypatch):
@@ -720,6 +742,7 @@ def test_update_toggle_requires_bundled_firmware(app_config, tmp_path, monkeypat
     monkeypatch.setattr(huessen_epf1301, "bundled_firmware_version", lambda *a, **k: None)
     monkeypatch.setattr(seeedstudio_e1004, "bundled_firmware_version", lambda *a, **k: None)
     monkeypatch.setattr(bigme_f7, "bundled_firmware_version", lambda *a, **k: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: None)
     client = _client(_bare_state(app_config), tmp_path)
     r = client.post("/hokku/api/screens/frame-1/update", json={"enabled": True})
     assert r.status_code == 409
