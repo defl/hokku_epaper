@@ -37,3 +37,8 @@ foreach(unit epd led board)
     target_link_libraries(test_f13_${unit} PRIVATE f13_panel_sim)
     add_test(NAME panel_${unit} COMMAND test_f13_${unit})
 endforeach()
+
+add_executable(test_f13_epd_diagnostic test_epd.c ${F13_DIR}/epd.c)
+target_compile_definitions(test_f13_epd_diagnostic PRIVATE HOKKU_TRIAL_PANEL=1)
+target_link_libraries(test_f13_epd_diagnostic PRIVATE f13_panel_sim)
+add_test(NAME panel_epd_diagnostic COMMAND test_f13_epd_diagnostic)

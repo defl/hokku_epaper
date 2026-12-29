@@ -9,6 +9,10 @@
 #include "messages.h"
 #include "text_render.h"
 
+#ifndef HOKKU_TRIAL_PANEL
+#define HOKKU_TRIAL_PANEL 0
+#endif
+
 #define ENABLE GPIO_PIN_8
 #define RESET GPIO_PIN_13
 #define BUSY GPIO_PIN_9
@@ -168,12 +172,21 @@ int epd_begin_frame(void)
     for (unsigned mask = LEFT; mask <= RIGHT; ++mask) {
         select_panel(mask);
         send_byte(0xf2);
-        uint8_t status = read_byte();
-        read_byte();
-        read_byte();
+        uint8_t status0 = read_byte();
+        uint8_t status1 = read_byte();
+        uint8_t status2 = read_byte();
         select_panel(NONE);
-        if (!(status & 1)) {
-            hlog("F13: controller %u not ready (0x%02x)\n", mask, status);
+        if (HOKKU_TRIAL_PANEL)
+            hlog("F13: controller %u status (f2): %02x %02x %02x\n",
+                 mask, status0, status1, status2);
+        /* Undriven MISO can read high even on the ready bit. Reject a
+         * constant level over all 24 samples, not an individual ff byte. */
+        if ((status0 == 0 || status0 == 0xff) && status0 == status1 && status0 == status2) {
+            hlog("F13: controller %u constant MISO during status\n", mask);
+            goto fail;
+        }
+        if (!(status0 & 1)) {
+            hlog("F13: controller %u not ready (0x%02x)\n", mask, status0);
             goto fail;
         }
     }
@@ -181,9 +194,11 @@ int epd_begin_frame(void)
     send_byte(0x40);
     if (!wait_ready())
         goto fail;
-    read_byte();
-    read_byte();
+    uint8_t tsc0 = read_byte();
+    uint8_t tsc1 = read_byte();
     select_panel(NONE);
+    if (HOKKU_TRIAL_PANEL)
+        hlog("F13: controller 1 temperature (40): %02x %02x\n", tsc0, tsc1);
     OS_MSleep(30);
     sent = 0;
     streaming = 1;

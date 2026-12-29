@@ -15,9 +15,20 @@
 PROJECT := hokku_bigme_f13
 
 HOKKU_TRIAL ?= 0
+HOKKU_TRIAL_MODE ?= serial
 ifeq ($(HOKKU_TRIAL),1)
 PRJ_EXTRA_SYMBOLS += -DHOKKU_BIGME_F13=1 -DHOKKU_TRIAL=1
+ifeq ($(HOKKU_TRIAL_MODE),watchdog)
+PRJ_EXTRA_SYMBOLS += -DHOKKU_TRIAL_WATCHDOG=1
+else ifeq ($(HOKKU_TRIAL_MODE),panel)
+PRJ_EXTRA_SYMBOLS += -DHOKKU_TRIAL_PANEL=1
+else ifneq ($(HOKKU_TRIAL_MODE),serial)
+$(error Unknown HOKKU_TRIAL_MODE)
+endif
 else ifeq ($(HOKKU_TRIAL),0)
+ifneq ($(HOKKU_TRIAL_MODE),serial)
+$(error Diagnostic modes require HOKKU_TRIAL=1)
+endif
 PRJ_EXTRA_SYMBOLS += -DHOKKU_BIGME_F13=1 -DHOKKU_TRIAL=0
 else
 $(error HOKKU_TRIAL must be 0 or 1, got '$(HOKKU_TRIAL)')

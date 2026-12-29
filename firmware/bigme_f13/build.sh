@@ -35,5 +35,6 @@ exec docker run --rm \
     -v "$(mount_path "$REPO"):/hokku_epaper" \
     -v "$(mount_path "$SDK"):/xr872_sdk" \
     -e HOKKU_TRIAL="${HOKKU_TRIAL:-0}" \
+    -e HOKKU_TRIAL_MODE="${HOKKU_TRIAL_MODE:-serial}" \
     "$IMAGE" bash -lc \
     'cd /hokku_epaper/firmware/bigme_f13 && XR872_SDK=/xr872_sdk CC_DIR=/usr/bin bash ci-build.sh'

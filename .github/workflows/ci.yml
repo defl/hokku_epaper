@@ -457,8 +457,10 @@ jobs:
       # Compile both modes but don't distribute an unproven board image.
       - name: Build F13 serial trial and production firmware
         run: |
-          for trial in 1 0; do
-            docker run --rm -e HOKKU_TRIAL="$trial" \
+          for mode in serial watchdog panel production; do
+            trial=1
+            if [ "$mode" = production ]; then trial=0; mode=serial; fi
+            docker run --rm -e HOKKU_TRIAL="$trial" -e HOKKU_TRIAL_MODE="$mode" \
               -v "${{ github.workspace }}:/hokku_epaper" \
               -v "${{ github.workspace }}/xr872_sdk:/xr872_sdk" \
               -w /hokku_epaper/firmware/bigme_f13 \

@@ -65,7 +65,7 @@ typedef struct {
 
     /* panel model inputs */
     int      present[3];       /* [SIM_LEFT], [SIM_RIGHT] answer on MISO */
-    uint8_t  status[3];        /* reply byte 0 to 0xf2 */
+    uint8_t  status[3][3];     /* three reply bytes to 0xf2 per controller */
     uint8_t  tsc[2];           /* reply to 0x40 */
     int      miso_float;       /* PA20 level when no controller drives it */
     uint64_t busy_reset_ms;    /* busy after RESET rises */

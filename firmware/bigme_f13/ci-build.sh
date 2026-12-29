@@ -16,13 +16,15 @@ set -e
 : "${XR872_SDK:=/xr872_sdk}"
 : "${CC_DIR:=/usr/bin}"
 : "${HOKKU_TRIAL:=0}"
+export HOKKU_TRIAL_MODE="${HOKKU_TRIAL_MODE:-serial}"
 chmod +x "$XR872_SDK/tools/mkimage" 2>/dev/null || true
 TOOLS=../common/xr872/tools
 
-case "$HOKKU_TRIAL" in
-    0) OUTDIR=release;       SUFFIX="" ;;
-    1) OUTDIR=release/trial; SUFFIX="-trial" ;;
-    *) echo "ERROR: HOKKU_TRIAL must be 0 or 1, got '$HOKKU_TRIAL'"; exit 1 ;;
+case "$HOKKU_TRIAL:$HOKKU_TRIAL_MODE" in
+    0:serial) OUTDIR=release;       SUFFIX="" ;;
+    1:serial) OUTDIR=release/trial; SUFFIX="-trial" ;;
+    1:watchdog|1:panel) OUTDIR=release/trial; SUFFIX="-trial-$HOKKU_TRIAL_MODE" ;;
+    *) echo "ERROR: invalid trial mode $HOKKU_TRIAL:$HOKKU_TRIAL_MODE"; exit 1 ;;
 esac
 
 # Version is the build input (hokku_version.h); the release filename carries it.

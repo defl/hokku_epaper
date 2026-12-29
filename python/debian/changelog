@@ -2,6 +2,7 @@ hokku-server (4.0.1~dev.101-1) unstable; urgency=medium
 
   * Add experimental Bigme F13 rendering, firmware selection and local
     backup-first setup. Distinguish the two Bigme boards before flashing.
+  * Keep the serial, watchdog and USB panel trial images out of packages.
 
  -- Thinkscape <270528+Thinkscape@users.noreply.github.com>  Tue, 29 Dec 2026 18:22:00 +1100
 

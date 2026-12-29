@@ -62,3 +62,33 @@ One factory frame contains 960,000 packed bytes using ink nibbles
 describe 300-byte left row blocks followed by 300-byte right row blocks,
 high nibble first. The renderer tests pin that layout independently of the
 shared Huessen packer. A correct byte count is not proof of glass orientation.
+
+## Supervised trials
+
+One F13, originally on stock 2.2.8. Inactive slot 1 only, with the original
+loader and factory slot 0 preserved. The following are observations, not
+instructions to flash a second unit.
+
+- **Serial 1.2.2:** the pre-XIP rescue request produced `hokku:rescue:ok`,
+  ROM sync, the expected JEDEC ID and matching loader bytes. On a separate
+  boot the trial reported slot 1 and read back VERIFIED slot 0 before XIP.
+  Console `upgrade` worked. The entire selector sector matched an appended
+  factory-slot entry. The stock application answered after a power cycle.
+- **Watchdog 1.2.3:** after selecting and rechecking stock, the trial printed
+  its stall marker and stopped progressing without a software reboot. Boot
+  traffic resumed 8.93 seconds after the marker, without USB re-enumeration.
+  The factory application then answered as 2.2.8. The configured 16-second
+  watchdog started before the five-second rescue window, not at the marker.
+- **USB panel 1.2.3:** both controllers returned `01 05 05` to `F2`, and the
+  primary returned `1e 80` to `40`. A 960,000-byte six-ink portrait card
+  received 235 chunk acknowledgements, matching CRC32 `be95e841` and
+  `REFRESHED`. Transfer took 91.60 s from READY; refresh and shutdown took
+  another 27.85 s. The observer confirmed upright text, all six labelled
+  swatches and continuous diagonals across the seam. Stock 2.2.8 answered
+  after the next startup.
+- The USB bridge disconnected about 298 seconds after enumeration on the
+  panel run. A dark LED alone did not indicate failure: the trial had the
+  indicators disabled. Check the port and query `status`.
+
+No case opening, hardware recovery, radio provisioning, OTA, sleep-current
+measurement or production installation was part of those tests.

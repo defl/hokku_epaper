@@ -24,8 +24,9 @@
  * A trial image (HOKKU_TRIAL=1, Bigme F13 only) is a different program built
  * from this file: level0 puts the image in the other slot back in charge and
  * verifies that by reading the boot cfg back, or enters the ROM download mode;
- * main() then only offers `status` and `upgrade` on the console. Everything
- * else here (network, panel, LEDs, config, state, OTA) is compiled out of it.
+ * The default trial then offers `status` and `upgrade`. Separate bench
+ * variants exercise watchdog expiry or an explicitly requested USB frame.
+ * No trial starts a network, LED, persistent settings or OTA service.
  */
 
 #ifndef HOKKU_TRIAL
@@ -136,6 +137,12 @@
 #endif
 #if HOKKU_TRIAL && !HOKKU_BIGME_F13
 #error "trial builds exist for the Bigme F13 only"
+#endif
+#if (HOKKU_TRIAL_WATCHDOG || HOKKU_TRIAL_PANEL) && !HOKKU_TRIAL
+#error "bench modes require the guarded trial"
+#endif
+#if HOKKU_TRIAL_WATCHDOG && HOKKU_TRIAL_PANEL
+#error "watchdog expiry and panel bring-up are separate tests"
 #endif
 
 #define SCREEN_NAME             HOKKU_SCREEN_NAME
@@ -1593,7 +1600,13 @@ void hokku_status_print(void)
 {
     printf("status: fw=%s model=%s image=%s %s\n", FIRMWARE_VERSION, SCREEN_MODEL,
            hokku_target_marker, hokku_trial_marker);
+#if HOKKU_TRIAL_PANEL
+    printf("status: slot=%d trial: USB panel, never confirmed\n", (int)g_boot_seq);
+#elif HOKKU_TRIAL_WATCHDOG
+    printf("status: slot=%d trial: watchdog expiry, never confirmed\n", (int)g_boot_seq);
+#else
     printf("status: slot=%d trial: serial only, never confirmed\n", (int)g_boot_seq);
+#endif
     printf("status: fallback=%s\n", g_arm_result);
     hokku_status_boot_cfg();
 }
@@ -1726,25 +1739,46 @@ void platform_init_level0(void)
 #endif /* HOKKU_RESCUE_HATCH */
 
 #if HOKKU_TRIAL
-/*
- * The trial's main(): the boot milestone, a report, and the console. Nothing
- * else runs: no WiFi (PRJCONF_NET_EN is 0 for this build), no panel, no LEDs,
- * no config or state, no OTA, no refresh thread. The console offers `status`
- * and `upgrade` (common/xr872/hokku_console.c). The boot cfg already reads
- * slot 0 (level0 returns only once it does), so the watchdog is no longer
- * needed: a hang here waits for a reset, and any reset starts slot 0.
- */
+#if HOKKU_TRIAL_PANEL
+/* The SDK starts the console inside platform_init(), so a command may arrive
+ * before main has stopped the guard. Never power a panel in that window. */
+static volatile int g_trial_ready;
+
+int hokku_trial_panel_ready(void)
+{
+    image_cfg_t cfg;
+    return g_trial_ready && g_rollback_armed && g_boot_seq == 1 &&
+           image_get_cfg(&cfg) == 0 && cfg.state == IMAGE_STATE_VERIFIED && cfg.seq == 0;
+}
+#endif
+
 int main(void)
 {
     platform_init();
+#if !HOKKU_TRIAL_WATCHDOG
     HAL_WDG_Stop();
-
-    printf("\nhokku %s TRIAL firmware (serial only)\n", SCREEN_NAME);
+#endif
+    printf("\nhokku %s TRIAL firmware\n", SCREEN_NAME);
     printf("hokku: image %s %s\n", hokku_target_marker, hokku_trial_marker);
     hokku_status_print();
-    printf("hokku: trial: no WiFi, panel, LEDs, config, state or OTA; "
-           "commands: status, upgrade\n");
+#if HOKKU_TRIAL_WATCHDOG
+    /* Unlike the old self-rebooting B0 experiment, level0 has already put
+     * stock back in charge. Recheck before deliberately withholding service. */
+    image_cfg_t cfg;
+    if (!g_rollback_armed || g_boot_seq != 1 || image_get_cfg(&cfg) != 0 ||
+        cfg.seq != 0 || cfg.state != IMAGE_STATE_VERIFIED)
+        hokku_trial_fail("watchdog fallback recheck", TRIAL_CFG_UNKNOWN);
+    hokku_rescue_print("hokku: trial: waiting for guard timeout; stock selected\r\n");
+    for (;;) { }   /* hardware timeout only: no feed, reset command or software reboot */
+#else
+#if HOKKU_TRIAL_PANEL
+    g_trial_ready = 1;
+    printf("hokku: trial: USB panel idle; no automatic refresh\n");
+#else
+    printf("hokku: trial: serial only; commands: status, upgrade\n");
+#endif
     return 0;
+#endif
 }
 #else
 /*

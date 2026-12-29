@@ -21,14 +21,24 @@ static enum cmd_status cmd_status_exec(char *cmd)
 }
 
 #if HOKKU_TRIAL
-/*
- * The trial image's console (hokku_app.c "Trial image"): `status`, and
- * `upgrade` into the ROM download mode. Nothing that reaches the network, the
- * panel, the LEDs, the config, the state or an OTA exists in this build.
- */
+#if HOKKU_TRIAL_PANEL == 1
+#include "panel_trial.h"
+
+static enum cmd_status cmd_trial_frame_exec(char *cmd)
+{
+    /* The receiver owns the handshake; no SDK ACK between READY and data. */
+    return hokku_trial_panel_frame(cmd) == HOKKU_TRIAL_FRAME_INVALID
+               ? CMD_STATUS_INVALID_ARG : CMD_STATUS_ACKED;
+}
+#endif
+
+/* Only the explicit panel trial adds a command to the recovery console. */
 static const struct cmd_data g_main_cmds[] = {
     { "upgrade", cmd_upgrade_exec },
     { "status",  cmd_status_exec },
+#if HOKKU_TRIAL_PANEL == 1
+    { "frame",   cmd_trial_frame_exec },
+#endif
 };
 #else
 #include "board.h"         /* hokku_battery_mv */

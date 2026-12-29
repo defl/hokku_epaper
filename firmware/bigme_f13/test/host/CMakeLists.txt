@@ -13,10 +13,9 @@ endif()
 
 # test_f13.c #include-s the shared XR872 application (common/xr872/hokku_app.c)
 # and its helpers as one translation unit, built as the Bigme F13, against the
-# shared SDK mocks (common/xr872/test/mocks). Built twice: the production image
-# and the serial-only trial image (HOKKU_TRIAL=1), whose build includes none of
-# the network, panel, LED, config or state headers, mocks or sources.
-foreach(variant f13 f13_trial)
+# shared SDK mocks (common/xr872/test/mocks). Trial variants do not link
+# the production refresh thread, network or persistent config.
+foreach(variant f13 f13_trial f13_watchdog f13_panel_guard)
     add_executable(test_${variant} test_f13.c)
     target_include_directories(test_${variant} PRIVATE
         ../../../common/xr872/test/mocks   # mock XR872 SDK headers (searched first)
@@ -28,10 +27,15 @@ foreach(variant f13 f13_trial)
 endforeach()
 target_compile_definitions(test_f13 PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=0)
 target_compile_definitions(test_f13_trial PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1)
+target_compile_definitions(test_f13_watchdog PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_WATCHDOG=1)
+target_compile_definitions(test_f13_panel_guard PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_PANEL=1)
 
 enable_testing()
 add_test(NAME f13       COMMAND test_f13)
 add_test(NAME f13_trial COMMAND test_f13_trial)
+add_test(NAME f13_watchdog COMMAND test_f13_watchdog)
+set_tests_properties(f13_watchdog PROPERTIES TIMEOUT 5)
+add_test(NAME f13_panel_guard COMMAND test_f13_panel_guard)
 
 # The F13 panel/LED/battery driver tests (simulated board), in the same ctest run.
 add_subdirectory(../panel panel)

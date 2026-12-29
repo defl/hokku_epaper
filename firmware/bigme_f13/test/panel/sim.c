@@ -44,7 +44,7 @@ void sim_reset(void)
     free_txn(&sim.cur);
     memset(&sim, 0, sizeof(sim));
     sim.present[SIM_LEFT] = sim.present[SIM_RIGHT] = 1;
-    sim.status[SIM_LEFT] = sim.status[SIM_RIGHT] = 0x01;
+    sim.status[SIM_LEFT][0] = sim.status[SIM_RIGHT][0] = 0x01;
     sim.tsc[0] = 0x19;
     sim.busy_reset_ms = 50;
     sim.busy_cmd_ms[0x04] = 150;    /* PON */
@@ -75,8 +75,8 @@ static int reply(unsigned chip, uint8_t cmd, unsigned idx)
 {
     if (!sim.present[chip])
         return -1;
-    if (cmd == 0xf2)
-        return idx == 0 ? sim.status[chip] : 0x00;
+    if (cmd == 0xf2 && idx < 3)
+        return sim.status[chip][idx];
     if (cmd == 0x40 && idx < 2)
         return sim.tsc[idx];
     return -1;

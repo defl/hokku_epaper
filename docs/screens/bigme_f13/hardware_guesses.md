@@ -13,10 +13,13 @@ interpretations of the stock code and SDK, not measurements at the pins.
   event. Compare idle and continuous sessions with monotonic times, record
   enumeration events and distinguish a partial read from a reset. A long
   successful read does not establish a minimum connection lifetime.
-- Exercise the watchdog timeout, not just a requested software reboot. Show
-  the factory app actually starting after a failed trial and re-read the
-  selector. Test the rescue window independently. A retained picture proves
-  neither boot nor recovery.
+- A verified stock selector followed by a watchdog timeout worked. This says
+  nothing about a crash before the selector change. The [XR872 boot-mode
+  table](https://github.com/XradioTech/xradiotech.github.io/blob/0e8191eb4b09c4528eb1540c9c5e75cb00723be4/docs/zh_CN/get-started/index.md#L199-L205)
+  identifies PB02 and PB03 sampled at reset. The F13 filing shows two
+  internal switches, but neither function is established. The
+  [F7 Pro button report](https://github.com/shermozle/bigme-f7-pro-firmware/blob/5671d7ebe4ef3eeebdd6368f96878055239a3eaa/docs/hardware.md#L86-L104)
+  describes a different board. Do not assume those switch assignments.
 - Factory voltage conversion appears to use PA14/ADC4 and a multiplier of
   `295000/110592` mV per count. Compare with the stock voltage reply and a
   meter; do not infer a percentage from the F7's charge curve. Check VBUS,
@@ -42,10 +45,9 @@ Simulated GPIO tests establish the driver sequence, not safe voltages.
 
 ## Glass and sleep
 
-1. After recovery and serial-only bring-up, use an explicitly authorised
-   panel build. Upload an asymmetric USB pattern with six named inks, corners,
-   an up arrow and a diagonal across the seam. Check both halves and a second
-   full refresh. Never use a production library for colour calibration.
+1. Repeat the successful portrait test across multiple refreshes and cold
+   boots. Check both halves and shutdown. Never use a production library for
+   colour calibration.
 2. Validate portrait and landscape separately. Hokku rotates the landscape
    canvas clockwise. A stock application using the opposite rotation is not
    evidence that portrait needs flipping. No F13 colour correction LUT or

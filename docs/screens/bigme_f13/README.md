@@ -5,6 +5,12 @@ app-independent recovery route on the test unit. A valid image that hangs
 before early recovery can leave the frame unable to start either application.
 A second slot and a good backup are not sufficient to get back in.
 
+One unit has booted three temporary images, returned to stock, and shown
+a correctly aligned six-ink portrait card. These were supervised bench
+operations with explicit acceptance of the pre-guard risk, **not** a successful
+independent recovery or a field test of the public installer. See the
+[measurements](hardware_facts.md#supervised-trials).
+
 This port tracks [#78](https://github.com/defl/hokku_epaper/issues/78).
 It targets the 13.3-inch XR872 frame, not the F7, F7 Pro or a Huessen.
 See [measured facts](hardware_facts.md) and [the remaining bench checks](hardware_guesses.md).
@@ -57,15 +63,33 @@ HOKKU_TRIAL=1 bash firmware/bigme_f13/build.sh
 bash firmware/bigme_f13/build.sh
 ```
 
-The serial trial goes under `firmware/release/trial/`, not in the OTA library.
-It exposes only `status` and `upgrade`. Its five-second UART hatch precedes
+All trial images go under `firmware/release/trial/`, not in the OTA library.
+The default exposes only `status` and `upgrade`. Its five-second UART hatch precedes
 flash initialisation. It requests ROM on reset, starts a watchdog and checks
 that it was selected as VERIFIED slot 1. It must read back VERIFIED slot 0
 before clearing the reset request and mapping XIP. A guard failure requests
-ROM rather than continuing to the application. Neither the reset flag's
-persistence on timeout nor watchdog fallback has been proven on this board.
+ROM rather than continuing to the application. A timeout after verified
+stock selection returned to stock. Persistence of the ROM request during
+a timeout **before** stock reselection has not been demonstrated.
 The linked-code check walks the main task through early init, not the reset
 vector, C runtime, IRQs, data pointers or ROM callbacks.
+
+With `HOKKU_TRIAL=1` two additional, separate diagnostic builds are available:
+
+- `HOKKU_TRIAL_MODE=watchdog` leaves the existing 16-second guard running
+  after verifying that the selector reads stock again. It deliberately stops
+  making progress. Capture the UART from cold boot, do not press the button,
+  and verify that the OEM identity returns. This tests timeout **after** the
+  selector write, not recovery from a fault before that write.
+- `HOKKU_TRIAL_MODE=panel` stays idle until an explicit USB `frame <crc32>`
+  command. The argument is eight hexadecimal digits, the IEEE CRC32 of the
+  entire packed payload. The command checks the fallback again, then powers
+  the panel. Use the `READY` / `K` / `DONE` / `REFRESHED` protocol. A short
+  upload or mismatched CRC must not refresh. Do not use an unmodified
+  production `frame` sender, which omits the expected CRC.
+
+Neither build enables Wi-Fi or OTA. A separate authorisation is required
+before energising an untested panel.
 
 The production build is `firmware/release/hokku-bigme_f13-<version>.img`.
 Keep both out of deployed servers during bring-up. Record the exact image

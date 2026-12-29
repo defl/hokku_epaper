@@ -316,7 +316,8 @@ static void test_startup_busy_timeout(void)
 static void test_status_not_ready(void)
 {
     start();
-    sim.status[SIM_LEFT] = 0x00;
+    sim.status[SIM_LEFT][0] = 0x00;
+    sim.status[SIM_LEFT][1] = 0x01;
     CHECK(epd_begin_frame() == 0, "status: left not ready fails begin");
     CHECK(!sim_find_cmd(CMD_TSC, 0, 0, NULL) && !sim_find_cmd(CMD_DTM, 0, 0, NULL),
           "status: left not ready stops before TSC and data");
@@ -324,18 +325,62 @@ static void test_status_not_ready(void)
     CHECK(parked() && wire_clean(), "status: left failure parks cleanly");
 
     start();
-    sim.status[SIM_RIGHT] = 0xfe;
+    sim.status[SIM_RIGHT][0] = 0xfe;
     CHECK(epd_begin_frame() == 0, "status: right with bit 0 clear fails begin");
     CHECK(sim_find_cmd(CMD_STATUS, SIM_RIGHT, 0, NULL) && !sim_find_cmd(CMD_DTM, 0, 0, NULL),
           "status: right checked, no data started");
     CHECK(strstr(sim.log_text, "controller 2") != NULL, "status: right failure names controller 2");
     CHECK(parked(), "status: right failure parked");
+}
 
+static void test_silent_controller(void)
+{
+    for (unsigned chip = SIM_LEFT; chip <= SIM_RIGHT; ++chip) {
+        for (int level = 0; level <= 1; ++level) {
+            start();
+            sim.present[chip] = 0;
+            sim.miso_float = level;
+            CHECK(epd_begin_frame() == 0, "silent: floating high or low fails begin");
+            const sim_txn *t = sim_find_cmd(CMD_STATUS, chip, 0, NULL);
+            CHECK(t && t == &sim.log[sim.nlog - 1] && t->reads[1] == 8 &&
+                  t->reads[2] == 8 && t->reads[3] == 8,
+                  "silent: stop at the silent IC after sampling its complete reply");
+            CHECK(strstr(sim.log_text, chip == SIM_LEFT ? "controller 1 constant MISO" :
+                                                        "controller 2 constant MISO") != NULL,
+                  "silent: identifies the unresponsive controller");
+            CHECK(parked() && wire_clean(), "silent: deselected and parked on failure");
+            epd_send_data(0xaa);
+            CHECK(epd_refresh() == 0, "silent: subsequent refresh refused");
+            CHECK(!sim_count_cmd(CMD_TSC) && !sim_count_cmd(CMD_DTM) &&
+                  !sim_count_cmd(CMD_PON) && !sim_count_cmd(CMD_DRF) && !sim_count_cmd(CMD_POF),
+                  "silent: no temperature, data, power or refresh commands");
+            CHECK(sim.power_ons == 1 && parked() && wire_clean(),
+                  "silent: no restart or stray clocks after failure");
+        }
+    }
+}
+
+static void test_mixed_status(void)
+{
     start();
-    sim.present[SIM_RIGHT] = 0;
-    sim.miso_float = 0;
-    CHECK(epd_begin_frame() == 0, "status: silent right controller fails begin");
-    CHECK(sim_count_cmd(CMD_DRF) == 0 && parked(), "status: silent controller parked, no refresh");
+    /* A single low bit in either trailing byte rules out a stuck-high line. */
+    static const uint8_t left[] = {0xff, 0xfe, 0xff};
+    static const uint8_t right[] = {0xff, 0xff, 0x7f};
+    memcpy(sim.status[SIM_LEFT], left, sizeof(left));
+    memcpy(sim.status[SIM_RIGHT], right, sizeof(right));
+    sim.tsc[0] = 0x1a;
+    sim.tsc[1] = 0x80;
+    CHECK(epd_begin_frame() == 1, "status: mixed replies with ff first byte are accepted");
+#if defined(HOKKU_TRIAL_PANEL) && HOKKU_TRIAL_PANEL
+    CHECK(strstr(sim.log_text, "controller 1 status (f2): ff fe ff") &&
+          strstr(sim.log_text, "controller 2 status (f2): ff ff 7f") &&
+          strstr(sim.log_text, "controller 1 temperature (40): 1a 80"),
+          "panel trial: raw status and temperature available before begin returns");
+#else
+    CHECK(sim.log_text_len == 0, "status: no successful probe diagnostics outside panel trial");
+#endif
+    epd_abort_frame();
+    CHECK(parked() && wire_clean(), "status: mixed reply frame aborts cleanly");
 }
 
 static void test_tsc_busy_timeout(void)
@@ -462,6 +507,8 @@ int main(void)
     test_begin_while_streaming();
     test_startup_busy_timeout();
     test_status_not_ready();
+    test_silent_controller();
+    test_mixed_status();
     test_tsc_busy_timeout();
     test_refresh_timeouts();
     test_pins_isolated();

@@ -45,6 +45,9 @@
 #include "mocks/image/flash.h"
 #include "mock_image.h"
 #include "mocks/driver/chip/hal_wdg.h"
+#if HOKKU_TRIAL_PANEL
+#include "mocks/console/console.h"
+#endif
 #if !HOKKU_TRIAL
 #include "mocks/common/framework/net_ctrl.h"
 #include "mocks/net/HTTPClient/HTTPCUsr_api.h"
@@ -91,6 +94,9 @@ static volatile uint32_t g_bias_reg;
 #include "../../../common/xr872/pm.c"
 #include "../../../common/xr872/state.c"
 #include "../../../common/xr872/image_target.c"
+#elif HOKKU_TRIAL_PANEL
+#include "../../../common/all/frame_proto.c"
+#include "../../panel_trial.c"
 #endif
 #include "../../../common/xr872/hokku_app.c"
 
@@ -136,6 +142,10 @@ static jmp_buf g_rom;
 void hokku_rescue_print(const char *s)
 {
     strncat(_uart, s, sizeof(_uart) - strlen(_uart) - 1);
+#if HOKKU_TRIAL_WATCHDOG
+    if (strstr(s, "waiting for guard timeout") != NULL)
+        longjmp(g_rom, 2);  /* intercept the last observation before the hardware wait */
+#endif
 }
 bool hokku_rescue_brom_on_reset(bool on)
 {
@@ -153,7 +163,7 @@ void hokku_rescue_enter_brom(void)
     longjmp(g_rom, 1);
 }
 
-#if !HOKKU_TRIAL
+#if !HOKKU_TRIAL || HOKKU_TRIAL_PANEL
 /* ── Stubs: panel (epd.h), LEDs (led.h), board ────────────────────────── */
 static int  _epd_begin_calls, _epd_begin_result = 1, _epd_begin_console_disabled = -1;
 static long _epd_data_bytes;
@@ -171,7 +181,9 @@ void epd_abort_frame(void) { _epd_abort_calls++; }
 int epd_refresh(void) { _epd_refresh_calls++; return _epd_refresh_result; }
 void epd_sleep(void) { _epd_sleep_calls++; }
 void epd_show_text(const char *msg) { (void)msg; _epd_text_calls++; }
+#endif
 
+#if !HOKKU_TRIAL
 static int _usb_present = 1;
 void led_init(void) { }
 void led_park_for_sleep(void) { }
@@ -714,9 +726,60 @@ static void test_trial_verified_boot(void)
           strstr(g_arm_result, "read back VERIFIED slot 0") != NULL,
           "trial: console and status report the read-back cfg");
 
+#if HOKKU_TRIAL_WATCHDOG
+    int reached = setjmp(g_rom);
+    if (!reached)
+        hokku_main_unused();
+    CHECK(reached == 2 && !_entered_rom && !_rom_on_reset && _mock_image_cfg.seq == 0 &&
+          _mock_wdg_start_called == 1 && !_mock_wdg_stop_called && !_mock_wdg_reboot_called,
+          "watchdog: with verified slot 0, wait for expiry without stopping or forcing a reboot");
+    _mock_image_cfg.seq = 1;
+    reached = setjmp(g_rom);
+    if (!reached)
+        hokku_main_unused();
+    CHECK(reached == 1 && _entered_rom && _mock_image_set_cfg_call_count == 1,
+          "watchdog: changed fallback enters rescue instead of waiting");
+#else
+#if HOKKU_TRIAL_PANEL
+    CHECK(!hokku_trial_panel_ready(), "panel locked until watchdog stopped");
+    CHECK(hokku_trial_panel_frame("51aeecc0") != 0 && !_epd_begin_calls,
+          "panel: a valid command cannot power the panel during boot");
+#endif
     hokku_main_unused();
     CHECK(_mock_wdg_stop_called == 1 && _mock_image_set_cfg_call_count == 1 && !_entered_rom,
           "trial: main() stops the watchdog and writes nothing more");
+#if HOKKU_TRIAL_PANEL
+    CHECK(hokku_trial_panel_ready(), "panel unlocked only with stock fallback");
+    CHECK(!_epd_begin_calls && !_epd_refresh_calls, "panel: boot never powers the panel");
+    CHECK(hokku_trial_panel_frame("") != 0 && hokku_trial_panel_frame("0000000g") != 0 &&
+          hokku_trial_panel_frame("51aeecc00") != 0 && !_epd_begin_calls,
+          "panel: absent, malformed and oversize checksums do not energize the panel");
+    _mock_uart_avail = EPD_IMAGE_BYTES - 1;
+    CHECK(hokku_trial_panel_frame("51aeecc0") != 0 && !_epd_refresh_calls &&
+          _epd_abort_calls == 1 && _mock_console_enable_called == 1,
+          "panel: even a one-byte truncation parks the panel and restores the console");
+    _mock_uart_delivered = 0;
+    _mock_uart_avail = EPD_IMAGE_BYTES;
+    CHECK(hokku_trial_panel_frame("51aeecc1") != 0 && !_epd_refresh_calls &&
+          _epd_abort_calls == 2 && _mock_console_enable_called == 2,
+          "panel: corrupted payload must not refresh");
+    _mock_uart_delivered = _mock_console_written_len = 0;
+    _mock_uart_avail = EPD_IMAGE_BYTES;
+    _epd_data_bytes = 0;
+    /* Independent zlib CRC32 of bytes(range(256)) repeated 3750 times. */
+    CHECK(hokku_trial_panel_frame("51AEECC0") == 0 && _epd_refresh_calls == 1 &&
+          _epd_data_bytes == EPD_IMAGE_BYTES && _mock_console_enable_called == 3 &&
+          _mock_console_written_len == 235,
+          "panel: full matching raster gets 235 ACKs and exactly one refresh");
+    _mock_image_cfg.seq = 1;
+    CHECK(!hokku_trial_panel_ready(), "panel refused if fallback changed");
+    CHECK(hokku_trial_panel_frame("51aeecc0") != 0 && _epd_begin_calls == 3,
+          "panel: a changed boot selector blocks even a valid command");
+    _mock_image_cfg.seq = 0;
+    _mock_image_get_cfg_result = -1;
+    CHECK(!hokku_trial_panel_ready(), "panel refused if selector unreadable");
+#endif
+#endif
 }
 
 /* level0 under one fault: 1 if it entered the ROM without mapping XIP. */
