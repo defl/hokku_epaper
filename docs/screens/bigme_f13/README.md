@@ -74,7 +74,7 @@ a timeout **before** stock reselection has not been demonstrated.
 The linked-code check walks the main task through early init, not the reset
 vector, C runtime, IRQs, data pointers or ROM callbacks.
 
-With `HOKKU_TRIAL=1` two additional, separate diagnostic builds are available:
+With `HOKKU_TRIAL=1` three additional, separate diagnostic builds are available:
 
 - `HOKKU_TRIAL_MODE=watchdog` leaves the existing 16-second guard running
   after verifying that the selector reads stock again. It deliberately stops
@@ -88,11 +88,23 @@ With `HOKKU_TRIAL=1` two additional, separate diagnostic builds are available:
   upload or mismatched CRC must not refresh. Do not use an unmodified
   production `frame` sender, which omits the expected CRC.
 
-Neither build enables Wi-Fi or OTA. A separate authorisation is required
-before energising an untested panel.
+- `HOKKU_TRIAL_MODE=network` enables the radio with RAM-only settings. No
+  automatic poll or display. Send only `join` followed by LF. After `JOIN READY`
+  send one 102-byte binary packet immediately: one byte each for SSID and
+  passphrase length, SSID (1–32 bytes) padded with zeros to 32, passphrase
+  (8–63 bytes) padded to 64, then little-endian IEEE CRC32 of the first 98
+  bytes. Use a private, non-logging serial connection. Never type credentials
+  at the console or resend after a timeout; normal console input echoes.
+  `link` reports DHCP readiness. `probe <url>` checks a full LAN response
+  without powering the display. `show <crc32> <url>` streams a second
+  response to the controllers, but refreshes only if the exact byte count and
+  CRC match. Use a single fixed image, not a rotating selection. CRC checks
+  transfer integrity, not server identity. Use a trusted LAN only.
+
+No trial enables OTA. Obtain separate approval before powering the panel.
 
 The production build is `firmware/release/hokku-bigme_f13-<version>.img`.
-Keep both out of deployed servers during bring-up. Record the exact image
+Keep all images out of deployed servers during bring-up. Record the exact image
 hash, not just the filename: builds include a timestamp. The factory loader
 in the `.img` is part of the container format and is **not** written.
 

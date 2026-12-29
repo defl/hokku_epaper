@@ -36,7 +36,7 @@ int hokku_trial_panel_frame(const char *args)
 
     if (!parse_frame_crc(args, &expected))
         return HOKKU_TRIAL_FRAME_INVALID;
-    if (!hokku_trial_panel_ready()) {
+    if (!hokku_trial_io_ready()) {
         printf("ABORTED boot guard\r\n");
         return -1;
     }

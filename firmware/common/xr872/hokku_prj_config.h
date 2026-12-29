@@ -28,8 +28,7 @@ extern "C" {
  * OTA cfg area: PRJCONF_SYSINFO_CHECK_OVERLAP makes sysinfo_init() refuse it
  * otherwise. Bigme F7: 0x300000, the vendor sysinfo partition.
  *
- * A trial image (HOKKU_TRIAL, Bigme F13 only) has no network at all (below)
- * and its sysinfo is RAM-only defaults: no sysinfo sector is read or written.
+ * Every F13 trial uses RAM-only sysinfo, including the optional network test.
  */
 #ifndef PRJCONF_SYSINFO_ADDR
 #error "board.h must define PRJCONF_SYSINFO_ADDR"
@@ -60,7 +59,12 @@ extern "C" {
 /* Services */
 #define PRJCONF_CONSOLE_EN              1
 #define PRJCONF_PM_EN                   1   /* enable PM framework (hibernation between refreshes) */
-#if HOKKU_TRIAL
+#if HOKKU_TRIAL_NETWORK
+/* This trial does HTTP directly from a console command, not a refresh task. */
+#define PRJCONF_CONSOLE_STACK_SIZE      (12 * 1024)
+#define PRJCONF_NET_EN                  1
+#define PRJCONF_NET_PM_EN               0
+#elif HOKKU_TRIAL
 /* Serial-only trial (hokku_app.c): platform_init starts no net_ctrl, WLAN or
  * lwIP, and the SDK's network console commands are compiled out. A trial never
  * hibernates, so the WLAN power hook below has nothing to do. */

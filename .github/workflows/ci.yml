@@ -454,10 +454,10 @@ jobs:
       - name: Build toolchain image
         run: docker build -t hokku-bigme_f13-builder firmware/bigme_f7
 
-      # Compile both modes but don't distribute an unproven board image.
-      - name: Build F13 serial trial and production firmware
+      # Build for review only; don't distribute an unproven board image.
+      - name: Build F13 diagnostics and production firmware
         run: |
-          for mode in serial watchdog panel production; do
+          for mode in serial watchdog panel network production; do
             trial=1
             if [ "$mode" = production ]; then trial=0; mode=serial; fi
             docker run --rm -e HOKKU_TRIAL="$trial" -e HOKKU_TRIAL_MODE="$mode" \

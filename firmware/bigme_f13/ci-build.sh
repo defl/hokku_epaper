@@ -6,7 +6,8 @@
 # applied) mounted at /xr872_sdk and CWD = firmware/bigme_f13.
 #
 # Env:
-#   HOKKU_TRIAL=1   build the serial-only trial image instead (hokku_app.c
+#   HOKKU_TRIAL_MODE=serial (default), watchdog, panel or network
+#   HOKKU_TRIAL=1   build the selected trial image instead (hokku_app.c
 #                   "Trial image": from slot 1 only; verifies the boot cfg
 #                   reads slot 0 or enters the ROM download mode),
 #                   written to firmware/release/trial/hokku-bigme_f13-<version>-trial.img
@@ -23,7 +24,7 @@ TOOLS=../common/xr872/tools
 case "$HOKKU_TRIAL:$HOKKU_TRIAL_MODE" in
     0:serial) OUTDIR=release;       SUFFIX="" ;;
     1:serial) OUTDIR=release/trial; SUFFIX="-trial" ;;
-    1:watchdog|1:panel) OUTDIR=release/trial; SUFFIX="-trial-$HOKKU_TRIAL_MODE" ;;
+    1:watchdog|1:panel|1:network) OUTDIR=release/trial; SUFFIX="-trial-$HOKKU_TRIAL_MODE" ;;
     *) echo "ERROR: invalid trial mode $HOKKU_TRIAL:$HOKKU_TRIAL_MODE"; exit 1 ;;
 esac
 

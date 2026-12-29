@@ -32,12 +32,51 @@ static enum cmd_status cmd_trial_frame_exec(char *cmd)
 }
 #endif
 
-/* Only the explicit panel trial adds a command to the recovery console. */
+#if HOKKU_TRIAL_NETWORK
+#include "trial_join.h"
+#include "trial_fetch.h"
+
+static enum cmd_status cmd_trial_join_exec(char *args)
+{
+    if (*args) {
+        /* Reject inline credentials and scrub the SDK's recall buffer.
+         * Input here has already echoed; only the binary handshake is private. */
+        memset(args, 0, strlen(args));
+        return CMD_STATUS_INVALID_ARG;
+    }
+    hokku_trial_join();
+    return CMD_STATUS_ACKED;
+}
+
+static enum cmd_status cmd_trial_link_exec(char *args)
+{
+    (void)args;
+    printf("LINK %s\r\n", hokku_trial_online() ? "UP" : "DOWN");
+    return CMD_STATUS_ACKED;
+}
+
+static enum cmd_status cmd_trial_probe_exec(char *args)
+{
+    hokku_trial_fetch(args, 0);
+    return CMD_STATUS_ACKED;
+}
+
+static enum cmd_status cmd_trial_show_exec(char *args)
+{
+    hokku_trial_fetch(args, 1);
+    return CMD_STATUS_ACKED;
+}
+#endif
 static const struct cmd_data g_main_cmds[] = {
     { "upgrade", cmd_upgrade_exec },
     { "status",  cmd_status_exec },
 #if HOKKU_TRIAL_PANEL == 1
     { "frame",   cmd_trial_frame_exec },
+#elif HOKKU_TRIAL_NETWORK
+    { "join",    cmd_trial_join_exec },
+    { "link",    cmd_trial_link_exec },
+    { "probe",   cmd_trial_probe_exec },
+    { "show",    cmd_trial_show_exec },
 #endif
 };
 #else

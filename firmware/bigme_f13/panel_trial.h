@@ -6,7 +6,7 @@
 #endif
 
 /* Set by hokku_app.c only after verified fallback and watchdog shutdown. */
-int hokku_trial_panel_ready(void);
+int hokku_trial_io_ready(void);
 
 /* SDK command tail after "frame ": exactly eight hexadecimal CRC32 digits.
  * Returns 0 on refresh, -1 after reporting an abort, or INVALID for the SDK

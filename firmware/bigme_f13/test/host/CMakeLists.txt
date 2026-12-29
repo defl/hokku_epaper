@@ -15,8 +15,13 @@ endif()
 # and its helpers as one translation unit, built as the Bigme F13, against the
 # shared SDK mocks (common/xr872/test/mocks). Trial variants do not link
 # the production refresh thread, network or persistent config.
-foreach(variant f13 f13_trial f13_watchdog f13_panel_guard)
-    add_executable(test_${variant} test_f13.c)
+foreach(variant f13 f13_trial f13_watchdog f13_panel_guard f13_network_guard trial_join trial_fetch)
+    if(variant MATCHES "^trial_")
+        add_executable(test_${variant} test_${variant}.c)
+        target_compile_definitions(test_${variant} PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_NETWORK=1)
+    else()
+        add_executable(test_${variant} test_f13.c)
+    endif()
     target_include_directories(test_${variant} PRIVATE
         ../../../common/xr872/test/mocks   # mock XR872 SDK headers (searched first)
         ../../../common/xr872/test         # "mocks/..." includes, mock_image.h
@@ -29,6 +34,7 @@ target_compile_definitions(test_f13 PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=0)
 target_compile_definitions(test_f13_trial PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1)
 target_compile_definitions(test_f13_watchdog PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_WATCHDOG=1)
 target_compile_definitions(test_f13_panel_guard PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_PANEL=1)
+target_compile_definitions(test_f13_network_guard PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1 HOKKU_TRIAL_NETWORK=1)
 
 enable_testing()
 add_test(NAME f13       COMMAND test_f13)
@@ -36,6 +42,9 @@ add_test(NAME f13_trial COMMAND test_f13_trial)
 add_test(NAME f13_watchdog COMMAND test_f13_watchdog)
 set_tests_properties(f13_watchdog PROPERTIES TIMEOUT 5)
 add_test(NAME f13_panel_guard COMMAND test_f13_panel_guard)
+add_test(NAME f13_network_guard COMMAND test_f13_network_guard)
+add_test(NAME trial_join COMMAND test_trial_join)
+add_test(NAME trial_fetch COMMAND test_trial_fetch)
 
 # The F13 panel/LED/battery driver tests (simulated board), in the same ctest run.
 add_subdirectory(../panel panel)

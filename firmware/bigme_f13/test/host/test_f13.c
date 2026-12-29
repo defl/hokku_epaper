@@ -740,16 +740,25 @@ static void test_trial_verified_boot(void)
     CHECK(reached == 1 && _entered_rom && _mock_image_set_cfg_call_count == 1,
           "watchdog: changed fallback enters rescue instead of waiting");
 #else
-#if HOKKU_TRIAL_PANEL
-    CHECK(!hokku_trial_panel_ready(), "panel locked until watchdog stopped");
+#if HOKKU_TRIAL_NETWORK
+    CHECK(!hokku_trial_io_ready(), "network locked until watchdog stopped");
+#elif HOKKU_TRIAL_PANEL
+    CHECK(!hokku_trial_io_ready(), "panel locked until watchdog stopped");
     CHECK(hokku_trial_panel_frame("51aeecc0") != 0 && !_epd_begin_calls,
           "panel: a valid command cannot power the panel during boot");
 #endif
     hokku_main_unused();
     CHECK(_mock_wdg_stop_called == 1 && _mock_image_set_cfg_call_count == 1 && !_entered_rom,
           "trial: main() stops the watchdog and writes nothing more");
-#if HOKKU_TRIAL_PANEL
-    CHECK(hokku_trial_panel_ready(), "panel unlocked only with stock fallback");
+#if HOKKU_TRIAL_NETWORK
+    CHECK(hokku_trial_io_ready(), "network unlocked only with stock fallback");
+    _mock_image_cfg.seq = 1;
+    CHECK(!hokku_trial_io_ready(), "network refused when stock is no longer selected");
+    _mock_image_cfg.seq = 0;
+    _mock_image_get_cfg_result = -1;
+    CHECK(!hokku_trial_io_ready(), "network refused if fallback cannot be read");
+#elif HOKKU_TRIAL_PANEL
+    CHECK(hokku_trial_io_ready(), "panel unlocked only with stock fallback");
     CHECK(!_epd_begin_calls && !_epd_refresh_calls, "panel: boot never powers the panel");
     CHECK(hokku_trial_panel_frame("") != 0 && hokku_trial_panel_frame("0000000g") != 0 &&
           hokku_trial_panel_frame("51aeecc00") != 0 && !_epd_begin_calls,
@@ -772,12 +781,12 @@ static void test_trial_verified_boot(void)
           _mock_console_written_len == 235,
           "panel: full matching raster gets 235 ACKs and exactly one refresh");
     _mock_image_cfg.seq = 1;
-    CHECK(!hokku_trial_panel_ready(), "panel refused if fallback changed");
+    CHECK(!hokku_trial_io_ready(), "panel refused if fallback changed");
     CHECK(hokku_trial_panel_frame("51aeecc0") != 0 && _epd_begin_calls == 3,
           "panel: a changed boot selector blocks even a valid command");
     _mock_image_cfg.seq = 0;
     _mock_image_get_cfg_result = -1;
-    CHECK(!hokku_trial_panel_ready(), "panel refused if selector unreadable");
+    CHECK(!hokku_trial_io_ready(), "panel refused if selector unreadable");
 #endif
 #endif
 }
