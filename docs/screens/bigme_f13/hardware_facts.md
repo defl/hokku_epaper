@@ -86,9 +86,18 @@ instructions to flash a second unit.
   another 27.85 s. The observer confirmed upright text, all six labelled
   swatches and continuous diagonals across the seam. Stock 2.2.8 answered
   after the next startup.
+- **Wi-Fi 1.2.4:** after verifying stock selection, the trial accepted an
+  in-memory station configuration and obtained a DHCP lease. A panel-off
+  HTTP probe took 0.52 s. A separate `show` took 8.76 s to fetch and stream
+  to the controllers, then 27.73 s to refresh and shut down. Each request
+  returned HTTP 200 with 960,000 bytes and CRC32 `9d6cc0a0`, matching an
+  independent client. The observer confirmed the new portrait card, its six
+  labelled colours and the seam. Two identity queries after restart returned
+  stock 2.2.8. The server had one image and the screen was set to portrait;
+  a first request before rendering finished returned 503.
 - The USB bridge disconnected about 298 seconds after enumeration on the
   panel run. A dark LED alone did not indicate failure: the trial had the
   indicators disabled. Check the port and query `status`.
 
-No case opening, hardware recovery, radio provisioning, OTA, sleep-current
-measurement or production installation was part of those tests.
+These tests did not cover case opening, independent recovery, persistent
+Wi-Fi settings, OTA, sleep current or a production installation.

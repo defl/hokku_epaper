@@ -52,7 +52,8 @@ Simulated GPIO tests establish the driver sequence, not safe voltages.
    canvas clockwise. A stock application using the opposite rotation is not
    evidence that portrait needs flipping. No F13 colour correction LUT or
    measured dynamic-range anchors are installed.
-3. Check Wi-Fi association, server fetch, KEEP vs DISPLAY, an outage and
-   recovery, timer wake twice, and an unplugged sleep cycle. Before any OTA,
+3. The network trial used a single RAM-only join and manual requests.
+   Check persistent provisioning, KEEP vs DISPLAY, recovery after an outage,
+   two timer wakes and an unplugged sleep cycle. Before any OTA,
    restore and boot stock, recheck protected bytes and reinstall from the
    documented checkout. A first OTA from slot 1 would overwrite stock slot 0.
