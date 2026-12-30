@@ -114,7 +114,8 @@ extern int hokku_poll_now(void);
 
 static enum cmd_status cmd_poll_exec(char *cmd)
 {
-    if (*cmd)
+    char *argv[1];
+    if (cmd_parse_argv(cmd, argv, cmd_nitems(argv)) != 0)
         return CMD_STATUS_INVALID_ARG;
     if (!hokku_poll_now())
         return CMD_STATUS_FAIL;

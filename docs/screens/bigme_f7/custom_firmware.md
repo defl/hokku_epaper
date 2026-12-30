@@ -71,9 +71,9 @@ was the near-brick the adversarial review caught (see [`ota.md`](ota.md#adversar
 
 ## Versions
 
-`FIRMWARE_VERSION` in `main.c`. Bring-up/test iterations ran `1.0.0` → `1.1.4`;
+`FIRMWARE_VERSION` in `hokku_version.h`. Bring-up/test iterations ran `1.0.0` → `1.1.4`;
 `1.2.0` was the first clean release, `1.2.1` the first fully user-driven web-GUI
-OTA; current is `1.2.17` (changes per release in the [CHANGELOG](../../../CHANGELOG.md)).
+OTA. See the [changelog](../../../CHANGELOG.md) for changes since then.
 The version is reported in `X-Firmware-Version` and the frame-state `fw`.
 
 ## Console commands (UART @115200)

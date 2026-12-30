@@ -46,7 +46,7 @@
 #include <stdbool.h>
 
 /* ── Mock headers (included before #define static; paths mirror the real
- *    XR872 SDK tree so main.c's own #include lines resolve unchanged) ──── */
+ *    XR872 SDK tree so hokku_app.c's own #include lines resolve unchanged) ──── */
 #include "mocks/kernel/os/os.h"
 #include "mocks/common/framework/platform_init.h"
 #include "mocks/common/framework/net_ctrl.h"
@@ -71,13 +71,13 @@
 
 /* ── Expose all static functions/globals from the firmware source ───────
  * #define static must come AFTER the mock headers so their own static-inline
- * mock functions keep their intended storage class. main.c defines its own
+ * mock functions keep their intended storage class. hokku_app.c defines its own
  * `int main(void)`; rename it so it doesn't collide with this file's. */
 #define static
 #define main hokku_main_unused
 
 #include "../../../common/xr872/hokku_config.c"
-#include "../../led.c"    /* led_usb_present() -> _mock_gpio, shared with main.c below */
+#include "../../led.c"    /* led_usb_present() -> _mock_gpio, shared with hokku_app.c */
 #include "../../../common/all/firmware_url.c"  /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/backoff.c"       /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/fetch_outcome.c"  /* shared reply decision */
@@ -91,8 +91,7 @@
 #include "../../../common/all/screen_ident.c"  /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/interactive.c"   /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/logbuf.c"        /* SoC-agnostic (shared with ESP32) */
-/* Shared XR872 code (firmware/common/xr872) — included before main.c so its
- * (now non-static) symbols are defined when main.c references them. */
+/* Define the shared helpers before including the application. */
 #include "../../../common/xr872/log.c"         /* hlog + POST-body accessors */
 #include "../../../common/xr872/clock.c"       /* hokku_clock_set/now */
 #include "../../../common/xr872/http_util.c"   /* read_resp_header_uint/str */
@@ -111,18 +110,12 @@
  * Caught by cppcheck's autoVariables check, not by the tests themselves (the
  * stack slot happens to survive long enough within a single call to pass). */
 
-/* Hardware I/O stubs: epd.c is pure SPI/GPIO bit-banging (documented gap
- * above, not unit tested), but its symbols are referenced (address-taken/
- * called) inside do_refresh()/refresh_thread_fn(), which ARE compiled into
- * this translation unit even though this file never calls them — so the
- * linker still needs definitions. Also heap_get_space/pm_start/
- * HAL_Flash_Init/HAL_Xip_Init/platform_cache_init, which main.c declares
- * via bare `extern` (no header, so no mock header covers them). */
-void epd_send_cmd(uint8_t cmd) { (void)cmd; }
+/* Hardware stubs. Panel GPIO timing is outside this host test. */
 void epd_send_data(uint8_t data) { (void)data; }
 void epd_init(void) { }
 static int _mock_epd_refresh_calls;
-void epd_refresh(void) { _mock_epd_refresh_calls++; }
+int epd_begin_frame(void) { return 1; }
+int epd_refresh(void) { _mock_epd_refresh_calls++; return 1; }
 static int  _mock_epd_text_calls;
 static char _mock_epd_text[HOKKU_MSG_MAX];
 void epd_show_text(const char *msg)

@@ -5,10 +5,11 @@
 ### Experimental
 
 - [Bigme F13](docs/screens/bigme_f13/README.md): 13.3" rendering, local USB
-  setup and firmware 1.2.9. Wireless updates worked in both directions on
-  one frame. The first update replaces the factory app and requires explicit
-  confirmation. Independent recovery is unproven; no F13 image is bundled.
-- Bigme F7 1.2.19 rejects trial and wrong-model OTA images, adds `status` to
+  setup and firmware 1.2.10. Wireless updates worked in both directions on
+  one frame with 1.2.8 and 1.2.9. The first update replaces the factory app
+  and requires explicit confirmation. Independent recovery is unproven;
+  no F13 image is bundled.
+- Bigme F7 1.2.20 rejects trial and wrong-model OTA images, adds `status` to
   the serial console and no longer logs Wi-Fi names. The two Bigme models
   share a USB ID; select the correct model before connecting.
 
@@ -36,7 +37,7 @@
 
 ### Firmware
 
-- `bigme_f7` **1.2.16 → 1.2.19**, `huessen_epf1301` **1.2.27 → 1.2.28**,
+- `bigme_f7` **1.2.16 → 1.2.20**, `huessen_epf1301` **1.2.27 → 1.2.28**,
   `seeedstudio_e1004` **1.2.7 → 1.2.8** — shared behaviour (messages, schedule
   and drift correction, update confirmation).
 

@@ -4,6 +4,7 @@ hokku-server (4.0.1~dev.101-1) unstable; urgency=medium
     Require consent before replacing factory firmware. Keep F13 images
     out of the package pending hardware acceptance.
   * Distinguish F7 and F13 before flashing or serving firmware.
+  * Use the shared panel interface on Bigme F7 1.2.20.
 
  -- Thinkscape <270528+Thinkscape@users.noreply.github.com>  Tue, 29 Dec 2026 18:22:00 +1100
 

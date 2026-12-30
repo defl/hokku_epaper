@@ -17,7 +17,7 @@ endif()
 # with all static storage classes stripped, all as ONE translation unit (not
 # led.c as a separate compiled object — that would give it its own private
 # copy of the mocks/driver/chip/hal_gpio.h _mock_gpio[] array via C's normal
-# per-TU `static` linkage, leaving main.c's led_usb_present() calls unable to
+# per-TU `static` linkage, leaving hokku_app.c's led_usb_present() calls unable to
 # see what a test set). The shared mocks (common/xr872/test/mocks) shadow the
 # real XR872 SDK headers (paths mirror the real SDK tree so the sources'
 # #include lines resolve unchanged).

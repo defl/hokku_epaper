@@ -2,4 +2,4 @@
  * (ci-build.sh reads it from here). */
 #pragma once
 
-#define FIRMWARE_VERSION        "1.2.19"
+#define FIRMWARE_VERSION        "1.2.20"

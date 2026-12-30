@@ -331,9 +331,11 @@ jobs:
       - name: Install cppcheck
         run: sudo apt-get install -y --no-install-recommends cppcheck
 
+      # The XR872 board and diagnostic variants exceed cppcheck's default 12 configurations.
       - name: Run cppcheck
         run: >
           cppcheck
+          --force
           --enable=all
           --std=c11
           --suppress=missingIncludeSystem

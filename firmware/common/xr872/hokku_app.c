@@ -651,9 +651,8 @@ void hokku_ota_manual(void)
  * One panel frame upload: begin, EPD_IMAGE_BYTES x epd_send_data(), then
  * exactly one of show (refresh) or abort. Every path that streams a picture
  * (an HTTP body, `frame`) goes through these, so the F13's panel is powered
- * down on every way out. On the F7 (no HOKKU_PANEL_FRAME_API) they are the
- * original calls: 0x10 to start, epd_refresh() to show, and an aborted
- * upload simply leaves the controller mid-DTM until the next 0x10.
+ * down on every way out. On the F7 an aborted upload leaves the controller
+ * mid-DTM until the next frame starts.
  */
 static int g_frame_open;    /* a frame was begun and is neither shown nor aborted */
 static int g_panel_fault;   /* a panel operation failed this boot */
@@ -662,16 +661,12 @@ static const char *g_frame_last = "none";
 
 static int hokku_frame_begin(void)
 {
-#if HOKKU_PANEL_FRAME_API
     if (!epd_begin_frame()) {
         g_panel_fault = 1;
         g_frame_last = "begin failed";
         hlog("hokku: panel did not start a frame\n");
         return 0;
     }
-#else
-    epd_send_cmd(0x10);                     /* DTM: data start transmission */
-#endif
     g_frame_open = 1;
     return 1;
 }
@@ -691,16 +686,12 @@ static void hokku_frame_abort(void)
 static int hokku_frame_show(void)
 {
     g_frame_open = 0;
-#if HOKKU_PANEL_FRAME_API
-    if (!epd_refresh()) {                   /* parks the panel either way */
+    if (!epd_refresh()) {
         g_panel_fault = 1;
         g_frame_last = "refresh failed";
         hlog("hokku: panel refresh FAILED\n");
         return 0;
     }
-#else
-    epd_refresh();
-#endif
     g_frame_last = "shown";
     return 1;
 }
@@ -782,12 +773,10 @@ int hokku_frame_receive(void)
     hlog("hokku: frame received (%u B, crc %08x) — refreshing\n",
          (unsigned)received, (unsigned)crc);
     ok = hokku_frame_show();                /* ~30 s */
-    // cppcheck-suppress knownConditionTrueFalse ; always 1 on the F7 (no refresh status)
     if (ok)
         printf("%s\r\n", FRAME_PROTO_REFRESHED);
 
     OS_MutexUnlock(&g_ota_lock);
-    // cppcheck-suppress knownConditionTrueFalse ; always 1 on the F7 (no refresh status)
     return ok ? 0 : -1;
 }
 
