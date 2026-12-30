@@ -267,7 +267,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f.deadline = deadline
                 f.require_time()
             if args.fast:
-                if not f.change_baud(FAST_BAUD) or not f.sync(attempts=1, timeout_per=0.5):
+                # The CH340 can need a second sync byte after the rate
+                # change. This is negotiation only: never retry a payload.
+                if not f.change_baud(FAST_BAUD) or not f.sync(attempts=5, timeout_per=0.2):
                     raise OSError("Fast serial link not verified; power cycle before reconnecting")
                 bootstrap.check_device(f)
                 if f.ser.baudrate != FAST_BAUD:
