@@ -17,11 +17,12 @@
 //          PENDING_VERIFY; esp_ota_mark_app_valid_cancel_rollback() confirms,
 //          esp_ota_mark_app_invalid_rollback_and_reboot() rolls back, and any
 //          reset while pending rolls back too.
-//   F7     see firmware/bigme_f7/main.c ("A/B try-boot rollback"): the boot cfg
+//   XR872  see firmware/common/xr872/hokku_app.c: the boot cfg
 //          keeps pointing at the previous slot until the image confirms; a
 //          reset before that boots the previous slot.
-// An image flashed over USB is not pending on either: the flasher selects it
-// outright, and only a crash before the boot milestone rolls it back.
+// On the F13 an unrecognised production build is pending even after USB
+// installation. A trial never confirms. On the F7 the USB install still
+// commits once boot reaches the milestone.
 #pragma once
 
 #include <stdbool.h>

@@ -35,7 +35,12 @@ typedef struct {
     /* 0 = nothing pending; else 1 + the slot (image seq) an OTA just wrote and
      * booted into, which has not reached the server yet (main.c). */
     uint8_t       ota_pending;
-    uint8_t       reserved[3];
+    /* The image recorded as confirmed: 1 + its slot (0 = none) and a 16-bit
+     * tag of its build (hokku_app.c). Used by screens that keep a USB-flashed
+     * image pending until it proves itself (HOKKU_CONFIRM_BY_TAG); zero on the
+     * others. */
+    uint8_t       confirmed_slot;
+    uint8_t       confirmed_tag[2];
     uint32_t      crc;            /* CRC-32 of everything above */
 } hokku_state_t;
 

@@ -8,10 +8,11 @@ curve.
 
 Getting the target onto the glass differs per model, so that is abstracted:
 
-  serial  Bigme F7 with the `frame` console command — pushes the exact bytes
-          down the UART (~17 s). Nothing depends on the server's preset, on
-          WiFi, or on which host the screen points at, which is what makes a
-          measurement session reproducible. Preferred where available.
+  serial  Bigme F7 / F13 with the `frame` console command — pushes the exact
+          bytes down the UART (~17 s on the F7, ~85 s for the F13's 960,000 B).
+          Nothing depends on the server's preset, on WiFi, or on which host the
+          screen points at, which is what makes a measurement session
+          reproducible. Preferred where available.
 
   server  Screens without `frame` (huessen_epf1301, seeedstudio_e1004) — upload
           the target PNG to a hokku server and pin it. Requires the server's
@@ -61,8 +62,10 @@ from colorimeter import D65_XYZ, Reading, finalise, make_instrument
 from hokku.screens.registry import DISPLAY_REGISTRY
 from hokku.webserver.dither_streaming import xyz_to_lab
 
-# Models whose firmware carries the `frame` console command.
-SERIAL_CAPABLE = {"bigme_f7"}
+# Models whose firmware carries the `frame` console command on the shared XR872
+# console. Kept in step with send_frame.XR872_CONSOLE_MODELS, which is not
+# imported here so the server and manual paths work without pyserial.
+SERIAL_CAPABLE = frozenset({"bigme_f7", "bigme_f13"})
 
 
 # ── Getting the target onto the glass ────────────────────────────────────────
@@ -76,8 +79,9 @@ class TargetDisplay:
 
 
 class SerialTargetDisplay(TargetDisplay):
-    def __init__(self, port: str):
+    def __init__(self, port: str, console_timeout_s: float = 180.0):
         self.port = port
+        self.console_timeout_s = console_timeout_s
 
     def show(self, model: str, panel_bytes: bytes, png_path: Path) -> bool:
         if model not in SERIAL_CAPABLE:
@@ -85,14 +89,15 @@ class SerialTargetDisplay(TargetDisplay):
             return False
         # Deliberately lazy: the server and manual paths must work on a machine
         # with no pyserial and no serial port at all.
-        import serial  # noqa: PLC0415
+        from send_frame import open_device, send_frame  # noqa: PLC0415
 
-        from send_frame import send_frame  # noqa: PLC0415
-
-        print(f"  opening {self.port} @115200")
-        s = serial.Serial(self.port, 115200, timeout=0.3)
-        s.dtr = False
-        s.rts = False
+        # open_device catches the XR872 console (it lives only seconds per wake),
+        # opens without pulsing DTR/RTS, and asserts interactive mode so the
+        # frame does not fetch or hibernate while the patches are being metered.
+        print(f"  catching the {model} console on {self.port}")
+        s = open_device(self.port, model, timeout_s=self.console_timeout_s)
+        if s is None:
+            return False
         try:
             return send_frame(s, panel_bytes, "calibration target")
         finally:

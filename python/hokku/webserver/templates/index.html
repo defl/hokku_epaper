@@ -503,11 +503,15 @@
   .screen-warning ul { margin: 6px 0 0 20px; padding: 0; }
 
   /* ── State details modal ──────────────────────────────────── */
-  .screen-config-modal { max-width: 420px; }
+  .modal.screen-config-modal { max-height: 90vh; overflow-y: auto; }
+  .factory-warning { margin: 12px 0; padding-left: 12px; border-left: 3px solid var(--vermilion); }
+  .screen-config-modal .factory-warning p { color: var(--ink); margin: 0 0 8px; font-size: 0.92em; }
+  .factory-warning label:not([hidden]) { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
   .screen-config-modal .config-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--bamboo-soft); }
   .screen-config-modal .config-row:last-child { border-bottom: none; }
   .screen-config-modal .config-row label:first-child { min-width: 140px; font-weight: 500; color: var(--stone); flex-shrink: 0; }
   .screen-config-modal .fw-section { margin-top: 8px; padding-top: 8px; }
+  .screen-config-modal .fw-section p { word-break: normal; overflow-wrap: anywhere; }
   .screen-config-modal .fw-section h4 { margin: 0 0 8px; font-size: 0.95em; font-weight: 600; color: var(--ink); font-family: var(--font-serif); }
   .state-modal { max-width: 560px; }
   .state-modal table { width: 100%; border-collapse: collapse; font-size: 0.85em; font-family: var(--font-mono); margin-top: 4px; }
@@ -872,6 +876,26 @@
     line-height: 1.6; color: var(--sumi);
   }
   .flash-f7-steps li { margin: 3px 0; }
+  #flash-f13-guide {
+    scroll-margin-top: 16px; margin-top: 16px; border-top: 2px solid var(--indigo);
+    padding-top: 16px; font-size: 0.92em; line-height: 1.6; overflow-wrap: anywhere;
+  }
+  #flash-f13-guide h3 { color: var(--indigo); font-size: 1.4rem; }
+  #flash-f13-guide p { max-width: 77ch; margin: 6px 0 12px; }
+  #flash-f13-guide label { display: flex; align-items: baseline; gap: 9px; cursor: pointer; }
+  #flash-f13-guide ol { list-style: decimal-leading-zero; padding-left: 2.6em; }
+  #flash-f13-guide li { border-top: 1px solid var(--bamboo-soft); margin-top: 16px; padding: 12px 0 0 6px; }
+  #flash-f13-guide li::marker { font: bold 1em var(--font-mono); color: var(--indigo); }
+  #flash-f13-guide h4 { font: 600 1.1rem var(--font-serif); }
+  #flash-f13-guide pre {
+    white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0;
+    border-left: 3px solid var(--bamboo); padding: 8px 12px;
+    background: var(--paper); font: 0.9em/1.65 var(--font-mono);
+  }
+  #flash-f13-guide .stop { color: var(--vermilion); font-weight: 600; }
+  #flash-f13-guide [hidden] { display: none; }
+  #sec-flash .config-row { flex-wrap: wrap; }
+  #flash-device { min-width: 0; max-width: 100%; }
 </style>
 </head>
 <body>
@@ -990,9 +1014,9 @@
   <div class="section-card">
     <p class="config-section-label">Provision a new screen over USB</p>
     <div class="flash-note">
-      Plug a Hokku screen into this device's USB port, then press Scan. Flashing
-      installs the bundled firmware and writes its Wi-Fi credentials and this
-      server's address. Note: scanning briefly resets a connected screen.
+      Scan checks USB ports on the <strong>server</strong>, not this browser.
+      It may briefly reset a connected screen. For a Bigme F13, use the local
+      setup guide instead. No server USB access is needed.
     </div>
 
     <div class="config-row">
@@ -1000,6 +1024,9 @@
       <select id="flash-device"><option value="">— press Scan to detect —</option></select>
       <button type="button" class="btn btn-secondary btn-small" id="flash-scan-btn"
               onclick="scanFlashDevices()">Scan</button>
+      <button type="button" class="btn btn-secondary btn-small" id="flash-f13-open"
+              aria-controls="flash-f13-guide" aria-expanded="false"
+              onclick="openF13Guide()">Bigme F13 · local USB setup</button>
     </div>
     <div id="flash-device-note" class="flash-note"></div>
 
@@ -1043,7 +1070,7 @@
       <div class="config-row">
         <label>Server URL:</label>
         <input type="text" id="flash-url">
-        <span class="flash-hint" id="flash-url-hint">Auto-detected for this server</span>
+        <span class="flash-hint" id="flash-url-hint">Enter the server’s LAN URL</span>
       </div>
 
       <div class="config-row">
@@ -1052,10 +1079,111 @@
       </div>
     </div>
 
+    <div id="flash-bigme-choose" hidden>
+      <div class="flash-note">
+        This is a <strong>Bigme frame</strong> on a CH340 USB bridge. The Bigme F7 and
+        F13 use the same bridge, so the USB id cannot tell them apart and the scan does
+        not query the frame. Check the label on the back and choose the model.
+      </div>
+      <div class="config-row">
+        <label>Which frame is this?</label>
+        <select id="flash-bigme-model" onchange="onFlashBigmeModelChange()">
+          <option value="">— choose the model —</option>
+          <option value="bigme_f7">Bigme F7</option>
+          <option value="bigme_f13">Bigme F13</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="flash-f13-guide" hidden tabindex="-1" aria-labelledby="flash-f13-title">
+      <h3 id="flash-f13-title">Bigme F13 · local USB setup</h3>
+      <p>This page supplies the image. Only the installer on your computer can check
+        the frame, back it up and write it. The F7 uses the same USB bridge but
+        different firmware. Never use the F7 installer.</p>
+      <p class="stop">A backup cannot rescue a boot loop by itself. Do not write
+        without a proven way to recover this frame independently of either app.</p>
+      <label>
+        <input type="checkbox" id="flash-f13-model" autocomplete="off" onchange="updateF13Guide()">
+        <span>I checked the label on the frame. It says <strong>Bigme F13</strong>.</span>
+      </label>
+      <ol id="flash-f13-steps" hidden>
+        <li>
+          <h4>Identify the port &amp; verify two backups</h4>
+          <p>Use a charged frame, a data cable and a computer that won’t sleep.
+            Close serial monitors and disconnect other CH340 devices. From a matching
+            Hokku checkout with Python dependencies installed, read
+            <code>docs/screens/bigme_f13/README.md</code> first.</p>
+          <pre>python -m serial.tools.list_ports -v
+python tools/f13_setup.py --help</pre>
+          <p>For an awake <strong>factory</strong> frame, identify the port by unplugging
+            and reconnecting. Set <code>PORT</code> to that port and <code>BACKUP</code>
+            to a new private directory outside the checkout. Back up the removable
+            card separately. The first command enters download mode.</p>
+          <pre>python tools/f13_setup.py backup --port "$PORT" --backup "$BACKUP"
+python tools/f13_setup.py inspect --backup "$BACKUP"</pre>
+          <p><strong>Already on guarded Hokku?</strong> Do not replace your original
+            backup. Use <code>inspect</code> with this unit’s original pair and journal.
+            Follow the guarded transition in the checkout, not the factory steps.</p>
+          <label>
+            <input type="checkbox" id="flash-f13-backup" autocomplete="off" onchange="updateF13Guide()">
+            <span>The installer verified both 8 MiB factory reads for this frame. I’ve kept them private.</span>
+          </label>
+        </li>
+        <li id="flash-f13-download-step" hidden>
+          <h4>Check the production image offline</h4>
+          <p id="flash-f13-firmware"></p>
+          <button type="button" class="btn btn-primary" id="flash-f13-download"
+                  onclick="downloadF13Image()">Download F13 image</button>
+          <p id="flash-f13-result" role="status"></p>
+          <div id="flash-f13-inspect" hidden>
+            <p>Set <code>IMAGE</code> to the downloaded file. Compare its SHA-256
+              with a trusted build record. The server’s digest checks the transfer,
+              not the publisher. Confirm that inspection reports <strong>production</strong>
+              and lists only the intended staging range.</p>
+            <pre id="flash-f13-inspect-command"></pre>
+            <label>
+              <input type="checkbox" id="flash-f13-review" autocomplete="off" onchange="updateF13Guide()">
+              <span>I verified the exact image, digest and write ranges for this unit.</span>
+            </label>
+          </div>
+        </li>
+        <li id="flash-f13-recovery" hidden>
+          <h4>Prove recovery before staging</h4>
+          <p>For factory entry, start from a fresh, awake stock boot for each
+            attempt. The installer must record two independent stock-to-ROM
+            catches for this unit. A running app’s upgrade command does not count.</p>
+          <pre>python tools/f13_setup.py status --entry catch --port "$PORT" --backup "$BACKUP"</pre>
+          <p class="stop">Stop if recovery isn’t proven. A previous F13 did not
+            demonstrate independent ROM entry. Do not bypass the installer checks.</p>
+          <p>Only after proving recovery, review the dry run for your installation.
+            These commands can enter download mode but do not program flash.
+            <strong>Choose one, not both.</strong></p>
+          <details>
+            <summary>Factory frame · stage in slot 1</summary>
+            <pre>python tools/f13_setup.py stage --port "$PORT" --backup "$BACKUP" --image "$IMAGE" --sha256 "$SHA256"</pre>
+          </details>
+          <details>
+            <summary>Guarded installation · promote with the original journal</summary>
+            <p>First follow the guarded transition notes and verify a fresh factory
+              boot. Keep the original backup and journal together.</p>
+            <pre>python tools/f13_setup.py promote --port "$PORT" --backup "$BACKUP" --image "$IMAGE" --sha256 "$SHA256"</pre>
+          </details>
+          <p>Stage and activate locally using the installer and recovery notes.
+            This keeps the factory app in slot 0. On supported builds, once Hokku
+            confirms its boot in slot 1, you can choose to replace the factory app
+            with the first wireless update in Screen Config. Keep this frame’s
+            original backup for USB restoration.</p>
+          <p>For local provisioning, verify the server address from the frame’s LAN:
+            <code id="flash-f13-url">Use the server’s LAN address and /hokku/screen/</code>.
+            Enter Wi-Fi credentials privately on the USB host.</p>
+        </li>
+      </ol>
+    </div>
+
     <div id="flash-f7-form" hidden>
       <div class="flash-note">
-        <strong>Bigme F7 (XR872).</strong> Installs Hokku firmware into slot 0 (the
-        bootloader and OEM backup slot are left untouched). A unit that
+        <strong>Bigme F7 (XR872).</strong> Installs Hokku firmware into the
+        inactive slot, preserving the bootloader and the other slot. A unit that
         <em>already runs Hokku firmware</em> enters update mode on its own — no
         touching needed. Only a <em>stock</em> unit needs the manual replug+press.
         Fill in Wi-Fi below and it's written for you after the flash.
@@ -1072,6 +1200,10 @@
       <div class="config-row">
         <label>Screen name:</label>
         <input type="text" id="flash-f7-name" placeholder="e.g. living-room (no spaces)" maxlength="63">
+      </div>
+      <div class="config-row">
+        <label for="flash-f7-url">Server URL:</label>
+        <input type="text" id="flash-f7-url" placeholder="Enter the server’s LAN URL">
       </div>
       <div class="flash-note" style="font-size:0.82em;">
         The F7 console can't take spaces in the Wi-Fi name, password, or screen name.
@@ -1098,7 +1230,17 @@
         </div>
       </div>
       <div class="config-row">
-        <button type="button" class="btn btn-primary" id="flash-f7-go-btn" onclick="startF7Flash()">Bootstrap F7</button>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:normal;">
+          <input type="checkbox" id="flash-f7-confirm" onchange="onF7ConfirmChange()">
+          <span>I have checked the label: this frame is a <strong>Bigme F7</strong>, not an F13.</span>
+        </label>
+      </div>
+      <div class="flash-note" style="font-size:0.82em;">
+        Before writing, the server asks a frame on stock firmware which model it is
+        and stops, without writing anything, if it is not an F7.
+      </div>
+      <div class="config-row">
+        <button type="button" class="btn btn-primary" id="flash-f7-go-btn" onclick="startF7Flash()" disabled>Bootstrap F7</button>
         <button type="button" class="btn btn-secondary" id="flash-f7-cancel-btn" onclick="cancelF7Flash()" hidden>Cancel</button>
         <span id="flash-f7-status" class="flash-status"></span>
       </div>
@@ -1429,6 +1571,7 @@ const FW_MODEL_LABELS = {
   huessen_epf1301: 'Huessen EPF1301',
   seeedstudio_e1004: 'Seeed reTerminal E1004',
   bigme_f7: 'Bigme F7',
+  bigme_f13: 'Bigme F13',
 };
 let firmwareLibraryLoaded = false;
 let firmwareRepo = '';
@@ -1463,6 +1606,7 @@ async function loadFirmwareLibrary() {
 }
 
 function renderFirmwareModels(data) {
+  showF13Firmware(data.models?.bigme_f13?.effective);
   const container = document.getElementById('firmware-models');
   const models = data.models || {};
   const rows = Object.keys(models);
@@ -2493,7 +2637,7 @@ function flashModelName(model) {
 }
 
 function flashDeviceLabel(d) {
-  if (d.is_bigme_f7) return `${d.port} — Bigme F7 (XR872)`;
+  if (d.is_bigme_ch340) return `${d.port} — Bigme F7 or F13 (choose the model)`;
   if (d.is_esp32) {
     let s = `${d.port} — ${flashModelName(d.model) || 'ESP32-S3 screen'}`;
     if (d.flash_read_ok === false) s += ' · flash unreadable';
@@ -2511,6 +2655,7 @@ async function scanFlashDevices() {
   const note = document.getElementById('flash-device-note');
   const prev = btn.textContent;
   btn.disabled = true; btn.textContent = 'Scanning…';
+  document.getElementById('flash-f13-open').disabled = true;
   note.textContent = 'Scanning USB serial ports…';
   try {
     // Each ESP32 device comes back with the model its USB id identifies, and its
@@ -2527,15 +2672,15 @@ async function scanFlashDevices() {
     flashDevices = data.devices || [];
     sel.innerHTML = '';
     // A screen is always USB-attached. Split the scan into things you can flash
-    // (recognised ESP32/F7), other USB serial gadgets, and the host's own
+    // (recognised ESP32/Bigme), other USB serial gadgets, and the host's own
     // on-board UARTs (no VID) — which can never be a screen.
-    const flashable = flashDevices.filter(d => d.is_esp32 || d.is_bigme_f7);
-    const usbOther  = flashDevices.filter(d => d.is_usb && !d.is_esp32 && !d.is_bigme_f7);
+    const flashable = flashDevices.filter(d => d.is_esp32 || d.is_bigme_ch340);
+    const usbOther  = flashDevices.filter(d => d.is_usb && !d.is_esp32 && !d.is_bigme_ch340);
     const hostPorts = flashDevices.filter(d => !d.is_usb);
 
     if (!flashDevices.length) {
       sel.innerHTML = '<option value="">— nothing found —</option>';
-      note.textContent = 'No serial devices found. Plug a screen into this device’s USB port, then press Scan.';
+      note.textContent = 'No server USB devices found. Bigme F13 setup runs on your computer.';
     } else {
       sel.appendChild(new Option('— select a device —', ''));
       // Real / plausible screens first.
@@ -2564,11 +2709,14 @@ async function scanFlashDevices() {
         note.textContent = 'No screen detected — only this device’s own serial ports. Plug a Hokku screen into USB and press Scan.';
       }
     }
+    const scanNote = note.textContent;
     onFlashDeviceChange();
+    if (!sel.value) note.textContent = scanNote;
   } catch (e) {
     note.textContent = 'Scan failed: ' + e;
   } finally {
     btn.disabled = false; btn.textContent = prev;
+    document.getElementById('flash-f13-open').disabled = false;
   }
 }
 
@@ -2578,16 +2726,20 @@ function onFlashDeviceChange() {
   const note = document.getElementById('flash-device-note');
   const port = sel.value;
   const dev = flashDevices.find(d => d.port === port);
-  const f7form = document.getElementById('flash-f7-form');
+  const choose = document.getElementById('flash-bigme-choose');
   form.hidden = !port;
-  if (f7form) f7form.hidden = true;
+  choose.hidden = true;
+  showBigmeForm('');
   if (!port || !dev) { note.textContent = ''; return; }
 
-  if (dev.is_bigme_f7) {
-    // The F7 (XR872) uses the BROM-catch bootstrap, not the ESP32/esptool form.
+  if (dev.is_bigme_ch340) {
+    // F7 or F13: the USB id is shared, so the operator picks the model. Every
+    // new selection starts unchosen, so a previous choice never carries over to
+    // another frame.
     form.hidden = true;
-    if (f7form) f7form.hidden = false;
-    note.textContent = 'Bigme F7 (XR872) detected — bootstrap it below.';
+    choose.hidden = false;
+    document.getElementById('flash-bigme-model').value = '';
+    note.textContent = 'Bigme frame (CH340) — choose the model below.';
     return;
   }
   if (!dev.is_esp32) {
@@ -2658,6 +2810,100 @@ function toggleFlashSecondWifi() {
   toggle.classList.toggle('open', open);
 }
 
+// Show the F7 bootstrap form, the F13 guidance, or neither ('').
+function showBigmeForm(model) {
+  const f7form = document.getElementById('flash-f7-form');
+  const f13guide = document.getElementById('flash-f13-guide');
+  const confirm = document.getElementById('flash-f7-confirm');
+  f7form.hidden = model !== 'bigme_f7';
+  f13guide.hidden = model !== 'bigme_f13';
+  document.getElementById('flash-f13-open').setAttribute('aria-expanded', !f13guide.hidden);
+  document.getElementById('flash-f13-model').checked = false;
+  updateF13Guide();
+  // The F7 confirmation is per frame: re-ask whenever the form is shown again.
+  confirm.checked = false;
+  onF7ConfirmChange();
+  if (!f13guide.hidden) {
+    if (!firmwareLibraryLoaded) showF13Firmware(lastBundledFirmwareVersions.bigme_f13);
+    f13guide.focus();
+  }
+}
+
+function openF13Guide() {
+  if (document.getElementById('flash-f13-open').disabled) return;
+  if (!document.getElementById('admin-body').classList.contains('open')) toggleAdmin();
+  document.getElementById('flash-device').value = '';
+  onFlashDeviceChange();
+  showBigmeForm('bigme_f13');
+  document.getElementById('flash-f13-guide').scrollIntoView({block: 'start'});
+}
+
+function showF13Firmware(version) {
+  document.getElementById('flash-f13-firmware').textContent = version
+    ? `Library selection: Bigme F13 ${version}. Downloading does not write the frame.`
+    : 'No production F13 image selected. Check the Firmware library below.';
+  document.getElementById('flash-f13-download').hidden = !version;
+}
+
+function updateF13Guide() {
+  const model = document.getElementById('flash-f13-model').checked;
+  const backup = document.getElementById('flash-f13-backup');
+  const review = document.getElementById('flash-f13-review');
+  document.getElementById('flash-f13-steps').hidden = !model;
+  if (!model) backup.checked = false;
+  document.getElementById('flash-f13-download-step').hidden = !backup.checked;
+  if (!backup.checked) {
+    document.getElementById('flash-f13-inspect').hidden = true;
+    document.getElementById('flash-f13-result').textContent = '';
+    review.checked = false;
+  }
+  document.getElementById('flash-f13-recovery').hidden = !review.checked;
+}
+
+async function downloadF13Image() {
+  if (!document.getElementById('flash-f13-model').checked
+      || !document.getElementById('flash-f13-backup').checked) return;
+  const btn = document.getElementById('flash-f13-download');
+  const result = document.getElementById('flash-f13-result');
+  btn.disabled = true;
+  document.getElementById('flash-f13-review').checked = false;
+  document.getElementById('flash-f13-inspect').hidden = true;
+  updateF13Guide();
+  result.textContent = 'Checking the F13 image…';
+  try {
+    const r = await fetch('/hokku/api/flash/f13/image?confirm_model=bigme_f13');
+    if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    const digest = r.headers.get('X-Image-SHA256');
+    const file = r.headers.get('Content-Disposition')?.match(/filename=(hokku-bigme_f13-[\w.-]+\.img)$/);
+    if (!file || !digest || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('Invalid F13 download metadata');
+    const blob = await r.blob();
+    if (!document.getElementById('flash-f13-backup').checked) return;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = file[1];
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    result.textContent = `Requested ${link.download} · ${blob.size.toLocaleString()} bytes`;
+    document.getElementById('flash-f13-inspect-command').textContent =
+      `SHA256=${digest}\npython tools/f13_setup.py inspect --backup "$BACKUP" --image "$IMAGE" --sha256 "$SHA256"`;
+    document.getElementById('flash-f13-inspect').hidden = false;
+  } catch (e) {
+    result.textContent = 'Download stopped: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function onFlashBigmeModelChange() {
+  showBigmeForm(document.getElementById('flash-bigme-model').value);
+}
+
+function onF7ConfirmChange() {
+  const go = document.getElementById('flash-f7-go-btn');
+  // Never re-enable the button while a bootstrap is running.
+  if (go && !flashPollTimer) go.disabled = !document.getElementById('flash-f7-confirm').checked;
+}
+
 function toggleF7ManualSteps() {
   const toggle = document.getElementById('flash-f7-manual-toggle');
   const body = document.getElementById('flash-f7-manual-body');
@@ -2672,7 +2918,7 @@ function setFlashStatus(msg, cls) {
 }
 
 function setFlashControlsDisabled(d) {
-  ['flash-device', 'flash-scan-btn', 'flash-go-btn', 'flash-model', 'flash-ssid', 'flash-pass',
+  ['flash-device', 'flash-scan-btn', 'flash-f13-open', 'flash-go-btn', 'flash-model', 'flash-ssid', 'flash-pass',
    'flash-ssid2', 'flash-pass2', 'flash-name'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = d;
@@ -2752,9 +2998,11 @@ function setF7Status(msg, cls) {
 function setF7Busy(busy) {
   const go = document.getElementById('flash-f7-go-btn');
   const cancel = document.getElementById('flash-f7-cancel-btn');
-  if (go) { go.disabled = busy; go.textContent = busy ? 'Bootstrapping…' : 'Bootstrap F7'; }
+  const confirmed = document.getElementById('flash-f7-confirm').checked;
+  if (go) { go.disabled = busy || !confirmed; go.textContent = busy ? 'Bootstrapping…' : 'Bootstrap F7'; }
   if (cancel) cancel.hidden = !busy;
-  ['flash-device', 'flash-scan-btn', 'flash-f7-ssid', 'flash-f7-pass', 'flash-f7-name'].forEach(id => {
+  ['flash-device', 'flash-scan-btn', 'flash-f13-open', 'flash-bigme-model', 'flash-f7-confirm',
+   'flash-f7-ssid', 'flash-f7-pass', 'flash-f7-name', 'flash-f7-url'].forEach(id => {
     const el = document.getElementById(id); if (el) el.disabled = busy;
   });
 }
@@ -2762,6 +3010,10 @@ function setF7Busy(busy) {
 async function startF7Flash() {
   const port = document.getElementById('flash-device').value;
   if (!port) { showToast('Select a device first'); return; }
+  if (document.getElementById('flash-bigme-model').value !== 'bigme_f7'
+      || !document.getElementById('flash-f7-confirm').checked) {
+    showToast('Confirm that this frame is a Bigme F7 first'); return;
+  }
   const ssid = document.getElementById('flash-f7-ssid').value.trim();
   const psk = document.getElementById('flash-f7-pass').value;
   const name = document.getElementById('flash-f7-name').value.trim();
@@ -2771,10 +3023,11 @@ async function startF7Flash() {
   }
   const body = {
     port,
+    confirm_model: 'bigme_f7',
     wifi_ssid1: ssid,
     wifi_pass1: psk,
     screen_name: name,
-    image_url: document.getElementById('flash-url').value,
+    image_url: document.getElementById('flash-f7-url').value,
   };
   setF7Status('Starting…', '');
   const log = document.getElementById('flash-log');
@@ -2823,18 +3076,29 @@ function pollF7Flash() {
   }, 1000);
 }
 
+async function refreshFlashUrl() {
+  const r = await fetch('/hokku/api/flash/server_url');
+  if (!r.ok) return;
+  const j = await r.json();
+  for (const id of ['flash-url', 'flash-f7-url']) {
+    const input = document.getElementById(id);
+    if (!input.value || input.value === input.defaultValue) input.value = j.url || '';
+    input.defaultValue = j.url || '';
+  }
+  document.getElementById('flash-url-hint').textContent = j.url
+    ? `${j.via === 'mdns' ? 'mDNS' : 'IP'}: ${j.address}`
+    : 'No LAN address detected. Enter a URL reachable from the frame.';
+  document.getElementById('flash-f13-url').textContent = j.url
+    || `Use your server’s LAN address, port ${j.port} and /hokku/screen/`;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
-  const sel = document.getElementById('flash-device');
-  if (sel) sel.addEventListener('change', onFlashDeviceChange);
-  fetch('/hokku/api/flash/server_url')
-    .then(r => r.json())
-    .then(j => {
-      const u = document.getElementById('flash-url');
-      const h = document.getElementById('flash-url-hint');
-      if (u && j.url) u.value = j.url;
-      if (h) h.textContent = j.via === 'mdns' ? `mDNS: ${j.address}` : `IP: ${j.address}`;
-    })
-    .catch(() => {});
+  document.getElementById('flash-device').addEventListener('change', onFlashDeviceChange);
+  refreshFlashUrl().catch(() => {});
+  if (location.hash === '#flash-f13-guide') openF13Guide();
+});
+window.addEventListener('hashchange', () => {
+  if (location.hash === '#flash-f13-guide') openF13Guide();
 });
 
 function formatHHMM(s) {
@@ -2916,12 +3180,7 @@ async function saveConfig() {
       const debugOn = document.getElementById('debug-fast-refresh').checked;
       document.getElementById('debug-active-banner').style.display = debugOn ? 'block' : 'none';
       // Re-derive the flash server URL — mDNS hostname may have changed.
-      fetch('/hokku/api/flash/server_url').then(r => r.json()).then(j => {
-        const u = document.getElementById('flash-url');
-        const h = document.getElementById('flash-url-hint');
-        if (u && j.url) u.value = j.url;
-        if (h) h.textContent = j.via === 'mdns' ? `mDNS: ${j.address}` : `IP: ${j.address}`;
-      }).catch(() => {});
+      refreshFlashUrl().catch(() => {});
       // Only refresh the volatile status (queue / screens) — DON'T reload the
       // form from the server, since the server now reflects exactly what the
       // user just submitted.
@@ -3027,13 +3286,14 @@ function formatMinutesLate(m) {
 }
 
 function formatBattery(s) {
-  // Last-known battery reading from the frame. Show percentage only in
-  // the main table — the precise voltage is available in the Details
-  // modal for anyone who wants it. Red <20% so "low" jumps out. The
-  // title attribute reveals the voltage on hover as a compromise.
   if (!s || s.battery_mv == null) return '<span style="color:#999">-</span>';
   const pct = s.battery_percent;
-  if (pct == null) return '<span style="color:#999">-</span>';
+  if (pct == null) {
+    const note = s.screen_model === 'bigme_f13'
+      ? '3.85 V nominal · 4.4 V charge limit. No calibrated charge estimate.'
+      : 'No charge estimate available.';
+    return `<span title="${note}">${s.battery_mv}&nbsp;mV</span>`;
+  }
   const colour = pct < 20 ? '#b91c1c' : '#333';
   const volts = (s.battery_mv / 1000).toFixed(2);
   return `<span style="color:${colour};font-weight:600" title="${volts} V (${s.battery_mv} mV)">${pct}%</span>`;
@@ -3076,15 +3336,14 @@ function renderScreens(screens, bundledFirmwareVersions) {
     .filter(s => s.late > 0);
 
   // Collect screens with outdated firmware.
-  // frame_state.fw has carried the version string since early firmware; use it as source of truth.
-  const screenFwVersion = n => (screens[n].state && screens[n].state.fw) || screens[n].firmware_version;
+  const screenFwVersion = n => screens[n].firmware_version || screens[n].state?.fw;
   // Outdated = this screen's model's bundled version is strictly NEWER than what the
   // screen runs. A plain !== also fires when the screen is AHEAD of the server (a dev
   // unit flashed by hand), which advertised a downgrade as "new version available"
   // and would have pushed an older build if the operator hit update.
   const outdated = names.filter(n => {
     const v = screenFwVersion(n), b = bundledFor(n);
-    return v && b && compareVersions(b, v) > 0;
+    return screens[n].ota_capable && v && b && compareVersions(b, v) > 0;
   });
 
   let html = '';
@@ -3108,24 +3367,24 @@ function renderScreens(screens, bundledFirmwareVersions) {
   if (outdated.length > 0) {
     html += '<div class="screen-warning">';
     html += '<strong>⚠ Screen' + (outdated.length > 1 ? 's have' : ' has') + ' outdated firmware.</strong> ';
-    html += `Open a screen's <em>Config</em> to update over-the-air, or use "Flash a screen" via USB.`;
+    html += `Open the screen’s <em>Config</em> to schedule an over-the-air update.`;
     html += '<ul>';
     outdated.forEach(n => {
-      html += `<li><strong>${n}</strong> — firmware ${screenFwVersion(n)} → <strong>${bundledFor(n)}</strong></li>`;
+      html += `<li><strong>${escapeHtml(n)}</strong> — firmware ${escapeHtml(screenFwVersion(n))} → <strong>${escapeHtml(bundledFor(n))}</strong></li>`;
     });
     html += '</ul></div>';
   }
 
-  // OTA config-migration errors — a should-never-happen bug; surface loudly.
+  // Includes migration failures, exhausted retries and A/B rollbacks.
   const otaErrors = names.filter(n => screens[n].ota_error);
   if (otaErrors.length > 0) {
     html += '<div class="screen-warning" style="border-color:#a33;background:#fdecec;color:#7a1f1f;">';
     html += '<strong>⛔ Firmware update error.</strong> ';
-    html += 'A config migration failed — this should never happen and likely indicates a bug; please report it.';
+    html += 'Check the screen and the selected firmware before trying again.';
     html += '<ul>';
     otaErrors.forEach(n => {
       const at = screens[n].ota_error_at ? ` (${screens[n].ota_error_at})` : '';
-      html += `<li><strong>${n}</strong> — ${escapeHtml(screens[n].ota_error)}${at}</li>`;
+      html += `<li><strong>${escapeHtml(n)}</strong> — ${escapeHtml(screens[n].ota_error)}${at}</li>`;
     });
     html += '</ul></div>';
   }
@@ -3148,8 +3407,10 @@ function renderScreens(screens, bundledFirmwareVersions) {
       : '<span style="color:var(--bamboo)">—</span>';
     let nameBadges = '';
     if (s.ota_error) nameBadges += ' <span title="Firmware update error" style="color:#a33;font-weight:700">⛔</span>';
-    else if (s.ota_pending) nameBadges += ' <span title="Firmware update scheduled for next refresh" style="color:var(--accent,#2a6);font-weight:700">⟳</span>';    const modelCell = s.screen_model
-      ? `<span style="font-family:var(--font-mono);font-size:0.85em">${escapeHtml(s.screen_model)}</span>`
+    else if (s.ota_awaiting_confirmation) nameBadges += ' <span title="Waiting for firmware boot confirmation">Confirming</span>';
+    else if (s.ota_capable && s.ota_pending) nameBadges += ' <span title="Firmware update scheduled for next refresh" style="color:var(--accent,#2a6);font-weight:700">⟳</span>';
+    const modelCell = s.screen_model
+      ? `<span style="font-family:var(--font-mono);font-size:0.85em">${fwEsc(fwLabel(s.screen_model))}</span>`
       : '<span style="color:var(--bamboo)">—</span>';
     const labelRow = (s.labels && s.labels.length)
       ? `<div class="label-chips" title="Only pictures carrying one of these labels are shown">${s.labels.map(l => `<span class="label-chip">${escapeHtml(l)}</span>`).join('')}</div>` +
@@ -3288,23 +3549,41 @@ async function setScreenRename(name, newName) {
   }
 }
 
-// Toggle the one-shot "update firmware on next refresh" flag for a screen.
-// The device performs the OTA the next time it polls (if it is OTA-capable).
-async function setScreenOtaPending(name, enabled) {
+async function setScreenOtaPending(name, checkbox, consent, mac, target) {
+  const enabled = checkbox.checked;
+  const body = {enabled};
+  if (consent && enabled) {
+    if (!consent.checked) {
+      checkbox.checked = false;
+      return;
+    }
+    Object.assign(body, {replace_factory: true, mac, target});
+  }
+  if (consent) consent.disabled = true;
+  checkbox.disabled = true;
   try {
     const r = await fetch(`/hokku/api/screens/${encodeURIComponent(name)}/update`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({enabled}),
+      body: JSON.stringify(body),
     });
-    if (!r.ok) throw new Error(await r.text());
+    if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    if (!checkbox.isConnected) return;
     if (lastScreens[name]) lastScreens[name].ota_pending = enabled;
     const statusEl = document.getElementById('ota-pending-status');
     if (statusEl) statusEl.textContent = enabled
       ? 'Will update on next refresh.'
       : 'Not scheduled to update.';
   } catch (e) {
-    alert('Failed to schedule firmware update: ' + e.message);
+    checkbox.checked = !enabled;
+    alert('Could not change the firmware schedule: ' + e.message);
+  } finally {
+    if (consent) {
+      consent.checked = false;
+      consent.disabled = false;
+      consent.parentElement.hidden = checkbox.checked;
+    }
+    checkbox.disabled = !!consent && !checkbox.checked;
   }
 }
 
@@ -3386,7 +3665,7 @@ function showScreenConfig(name) {
       </div>`;
     body += `<div id="rename-status" style="font-size:0.85em;color:var(--stone);margin-top:4px">Letters, digits, spaces and - _ . ' ( ). The screen picks up the new name on its next refresh; history and settings are kept.</div>`;
   } else {
-    body += `<div style="font-size:0.85em;color:var(--stone)">This screen's firmware doesn't report a MAC address, so it can't be renamed from here — update its firmware first.</div>`;
+    body += `<div class="flash-note">The last check-in had no MAC address. The server uses the name to match this screen, so renaming is unavailable.</div>`;
   }
   body += `</div>`;
 
@@ -3424,43 +3703,82 @@ function showScreenConfig(name) {
   }
   body += `</div>`;
 
-  const urlOverride = s.server_url_override || '';
-  const thisServerUrl = document.getElementById('flash-url')?.value || '';
-  body += `<div class="fw-section">`;
-  body += `<h4>Server URL override</h4>`;
-  body += `<div style="font-size:0.85em;color:var(--stone);margin-bottom:8px">Applied to the screen's NVS config on next OTA update. Leave blank to keep the screen's current URL.</div>`;
-  body += `<input type="url" id="url-override-input" value="${escapeHtml(urlOverride)}"
-      placeholder="${escapeHtml(thisServerUrl || 'http://server/hokku/screen/')}"
-      style="width:100%;box-sizing:border-box;font-size:0.9em;"
-      onchange="setScreenUrlOverride('${safeName}', this.value)">`;
-  body += `</div>`;
+  if (s.nvs_override_capable) {
+    const thisServerUrl = document.getElementById('flash-url').defaultValue;
+    body += `<div class="fw-section"><h4>Server URL override</h4>`;
+    body += `<div class="flash-note">Applied to the screen’s NVS config on the next OTA update. Leave blank to keep its current URL.</div>`;
+    body += `<input type="url" id="url-override-input" value="${escapeHtml(s.server_url_override || '')}"
+        placeholder="${escapeHtml(thisServerUrl || 'Enter a URL reachable from the frame')}"
+        style="width:100%;box-sizing:border-box;font-size:0.9em;"
+        onchange="setScreenUrlOverride('${safeName}', this.value)"></div>`;
+  }
 
   const bundledForThis = (s.screen_model && lastBundledFirmwareVersions[s.screen_model]) || null;
-  if (bundledForThis) {
-    const curFw = (s.state && s.state.fw) || s.firmware_version || 'unknown';
-    const upToDate = curFw === bundledForThis;
-    body += `<div class="fw-section">`;
-    body += `<h4>Firmware update</h4>`;
+  const curFw = s.firmware_version || s.state?.fw || 'unknown';
+  const f13 = s.screen_model === 'bigme_f13';
+  const upToDate = curFw === bundledForThis;
+  body += `<div class="fw-section"><h4>Firmware</h4>`;
+  body += `<div class="flash-note">Reported: <strong>${escapeHtml(curFw)}</strong></div>`;
+  if (s.ota_awaiting_confirmation) {
+    body += `<p class="flash-note">The new firmware has started. Waiting for the frame to confirm the update on its next check-in.</p>`;
+  } else if (!s.ota_capable) {
+    if (f13) {
+      body += `<p class="flash-note">${s.renamable
+        ? 'This frame is not advertising OTA. It can be renamed over Wi-Fi.'
+        : 'Guarded and trial F13 builds do not support remote updates.'}
+        Wait for a confirmed boot. Older stock-preserving builds need a local
+        USB update before they can offer a first wireless update.</p>`;
+      body += `<button type="button" class="btn btn-secondary btn-small"
+          onclick="document.getElementById('screen-config-close').click(); openF13Guide()">F13 local USB setup</button>`;
+    } else {
+      body += `<p class="flash-note">This screen did not advertise over-the-air updates. Check the model’s USB setup instructions.</p>`;
+    }
+  } else if (!bundledForThis) {
+    body += `<p class="flash-note">OTA enabled on this frame. No image for this model is selected in the firmware library.</p>`;
+  } else {
     if (s.ota_error) {
       const at = s.ota_error_at ? ` (${s.ota_error_at})` : '';
-      body += `<div style="background:#fdecec;border:1px solid #a33;color:#7a1f1f;border-radius:4px;padding:8px;margin-bottom:8px;font-size:0.85em">⛔ Last update attempt failed: ${escapeHtml(s.ota_error)}${at}. This should never happen — please report it.</div>`;
+      body += `<div style="background:#fdecec;border:1px solid #a33;color:#7a1f1f;border-radius:4px;padding:8px;margin-bottom:8px;font-size:0.85em">⛔ Last update attempt failed: ${escapeHtml(s.ota_error)}${at}.</div>`;
     }
-    body += `<div style="font-size:0.85em;color:var(--stone);margin-bottom:8px">Installed: <strong>${escapeHtml(curFw)}</strong> · Available: <strong>${escapeHtml(bundledForThis)}</strong>${upToDate ? ' (up to date)' : ''}</div>`;
-    if (s.ota_capable) {
-      const checked = s.ota_pending ? 'checked' : '';
-      body += `<label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-        <input type="checkbox" ${checked} onchange="setScreenOtaPending('${safeName}', this.checked)">
-        <span>Update firmware on next refresh${upToDate ? ' (re-flash current version)' : ''}</span>
+    const action = upToDate ? 'Re-flash the current version'
+      : compareVersions(curFw, bundledForThis) > 0 ? 'Downgrade firmware' : 'Update firmware';
+    body += `<div class="flash-note">Library selection: <strong>${escapeHtml(bundledForThis)}</strong></div>`;
+    if (f13 && s.state?.ota_oem === 1) {
+      body += `<div class="factory-warning">
+        <p><strong>The first wireless update erases the factory app.</strong>
+          It replaces the only copy on this frame, in slot 0. The current Hokku
+          app in slot 1 stays available for rollback.</p>
+        <p>Restoring factory firmware requires USB access and this frame’s own
+          verified backup. A running app’s USB rescue command is not independent
+          hardware recovery.</p>
+        <label ${s.ota_pending ? 'hidden' : ''}>
+          <input type="checkbox" id="ota-replace-factory" autocomplete="off">
+          <span>I’ve kept this frame’s backup and agree to replace the factory
+            app with Hokku ${escapeHtml(bundledForThis)}.</span>
+        </label>
+      </div>`;
+    }
+    body += `<label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="ota-schedule" autocomplete="off" ${s.ota_pending ? 'checked' : ''}>
+        <span>${action} on next refresh</span>
       </label>`;
-      body += `<div id="ota-pending-status" style="font-size:0.85em;color:var(--stone);margin-top:4px">${s.ota_pending ? 'Will update on next refresh.' : 'Not scheduled to update.'}</div>`;
-    } else {
-      body += `<div style="font-size:0.85em;color:#a33">This screen's firmware predates over-the-air updates — connect USB and use "Flash a screen" to enable them.</div>`;
-    }
-    body += `</div>`;
+    body += `<div id="ota-pending-status" class="flash-note">${s.ota_pending ? 'Will update on next refresh.' : 'Not scheduled to update.'}</div>`;
   }
+  body += `</div>`;
 
   document.getElementById('screen-config-title').textContent = `Config — ${name}`;
   document.getElementById('screen-config-body').innerHTML = body;
+  const schedule = document.getElementById('ota-schedule');
+  const consent = document.getElementById('ota-replace-factory');
+  if (consent) {
+    schedule.disabled = !schedule.checked;
+    consent.onchange = () => { schedule.disabled = !consent.checked; };
+  }
+  if (schedule) {
+    // Bind to the frame and selection displayed when the dialog opened,
+    // not a newer dashboard refresh behind it.
+    schedule.onchange = () => setScreenOtaPending(name, schedule, consent, s.mac, bundledForThis);
+  }
 
   const modal = document.getElementById('screen-config-modal');
   modal.classList.add('show');
@@ -3510,8 +3828,11 @@ async function showScreenDetails(name) {
   const bundledForThis = (s.screen_model && lastBundledFirmwareVersions[s.screen_model]) || null;
   keys.forEach(k => {
     let val = formatStateValue(k, s.state[k], s.state);
-    if (k === 'fw' && bundledForThis && compareVersions(bundledForThis, s.state[k]) > 0) {
-      val += ` <span style="color:#a33;font-weight:600">→ new version available: ${bundledForThis}</span>`;
+    if (k === 'bat_mv' && s.screen_model === 'bigme_f13') {
+      val += ' · uncalibrated, 3.85 V nominal / 4.4 V limit';
+    }
+    if (k === 'fw' && s.ota_capable && bundledForThis && compareVersions(bundledForThis, s.state[k]) > 0) {
+      val += ` <span style="color:#a33;font-weight:600">→ new version available: ${escapeHtml(bundledForThis)}</span>`;
     }
     rows += `<tr><td>${k}</td><td>${val}</td></tr>`;
   });
@@ -4524,6 +4845,7 @@ async function refreshStatus() {
     // Screens
     lastScreens = data.screens || {};
     lastBundledFirmwareVersions = data.bundled_firmware_versions || {};
+    showF13Firmware(lastBundledFirmwareVersions.bigme_f13);
     renderScreens(data.screens, lastBundledFirmwareVersions);
 
     // Memory budget: detected system memory + the derived decode budget / workers.

@@ -20,6 +20,64 @@ from hokku.screens.flasher_registry import esp32_screen
 
 logger = logging.getLogger(__name__)
 
+# Display names for the models a stock Bigme frame can report (see
+# hokku.common.xr872.identity). Used only in operator-facing log lines.
+_STOCK_MODEL_NAMES = {
+    "bigme_f7": "Bigme F7",
+    "bigme_f7pro": "Bigme F7 Pro",
+    "bigme_f13": "Bigme F13",
+}
+
+
+def identify_attached_stock(port: str):
+    """Ask the frame on *port* for its stock identity; return the
+    :class:`~hokku.common.xr872.identity.StockIdentity` or None.
+
+    Opens the port without toggling DTR/RTS and sends only the read-only stock
+    identity request. Called solely from a flash job the operator started for
+    this port, never from a scan. Serial errors propagate."""
+    from hokku.common.xr872.catch import open_stable  # noqa: PLC0415
+    from hokku.common.xr872.identity import identify_stock  # noqa: PLC0415
+
+    ser = open_stable(port)
+    try:
+        return identify_stock(ser)
+    finally:
+        ser.close()
+
+
+def f7_preflight(port: str, on_line, should_cancel) -> None:
+    """Refuse to bootstrap a frame on *port* that says it is not a Bigme F7.
+
+    The F7 and F13 share the CH340 USB id, so the operator's confirmation is the
+    only positive model signal for a frame that stays silent. A frame running
+    stock firmware answers the identity request, and any well-formed answer
+    other than ``bigme_f7`` (the F13, the F7 Pro, or an unrecognised serial
+    prefix) aborts the job before anything is written. No answer means the
+    frame is asleep or already runs Hokku firmware, and the job continues on the
+    operator's confirmation. Raises ``RuntimeError`` on refusal or cancel."""
+    on_line(f"Preflight: asking the frame on {port} which model it is (read-only)...")
+    try:
+        ident = identify_attached_stock(port)
+    except Exception as exc:  # pyserial raises SerialException/OSError subclasses
+        raise RuntimeError(
+            f"preflight could not open {port} to identify the frame: {exc}. Nothing was written."
+        ) from exc
+    if should_cancel():
+        raise RuntimeError("cancelled by the operator before anything was written")
+    if ident is None:
+        on_line("  No stock identity reply (frame asleep, or already on Hokku firmware).")
+        on_line("  Continuing as a Bigme F7 on the operator's confirmation.")
+        return
+    name = _STOCK_MODEL_NAMES.get(ident.model_id or "", "an unrecognised Bigme model")
+    if ident.model_id != "bigme_f7":
+        raise RuntimeError(
+            f"the frame on {port} identifies as {name} (stock firmware "
+            f"{ident.firmware_version}), not a Bigme F7. Nothing was written."
+        )
+    on_line(f"  Frame identifies as {name} (stock firmware {ident.firmware_version}).")
+
+
 _job_ids = itertools.count(1)
 
 # How long a scanned screen may sit in the bootloader waiting for the flash that
@@ -146,8 +204,9 @@ class FlashJobManager:
 
     def cancel(self) -> bool:
         """Request the running job stop at its next checkpoint. Only the Bigme F7
-        catch loop is interruptible; an esptool flash is not, so cancelling one is
-        refused (returns False) rather than falsely reporting success."""
+        job (preflight + catch loop) is interruptible; an esptool flash is not, so
+        cancelling one is refused (returns False) rather than falsely reporting
+        success."""
         with self._lock:
             job = self._job
             if job is None or job["state"] != "running":
@@ -200,10 +259,12 @@ class FlashJobManager:
     def start_f7(self, port: str, image_path: Path, provision: dict | None = None) -> int | None:
         """Begin a Bigme F7 (XR872) BROM bootstrap in a background thread.
 
-        Enters the BROM (no-touch ``upgrade`` if the unit runs Hokku firmware, else a
-        replug+press catch), writes slot 0, and — if ``provision`` is given — writes
-        Wi-Fi/config over the console after a power-cycle. Returns the job id, or
-        ``None`` if a flash is already running."""
+        First runs :func:`f7_preflight`, which aborts if the frame identifies as
+        anything but an F7. Then enters the BROM (no-touch ``upgrade`` if the unit
+        runs Hokku firmware, else a replug+press catch), writes the inactive slot,
+        and — if ``provision`` is given — writes Wi-Fi/config. The caller must
+        already hold the operator's confirmation that this is an F7. Returns the
+        job id, or ``None`` if a flash is already running."""
         job = self._new_job(port, kind="bigme_f7", screen_model="bigme_f7")
         if job is None:
             return None
@@ -229,12 +290,19 @@ class FlashJobManager:
         return job_id
 
     def _run_f7(self, job: dict, port: str, image_path: Path, provision: dict | None) -> None:
+        def on_line(ln: str) -> None:
+            self._append(job, ln)
+
+        def should_cancel() -> bool:
+            return bool(job.get("cancel"))
+
         try:
+            f7_preflight(port, on_line, should_cancel)
             result = f7_bootstrap.bootstrap_device(
                 port,
                 image_path,
-                on_line=lambda ln: self._append(job, ln),
-                should_cancel=lambda: bool(job.get("cancel")),
+                on_line=on_line,
+                should_cancel=should_cancel,
                 provision=provision,
             )
             duration = time.time() - job["started_at"]

@@ -191,6 +191,11 @@ def main() -> int:
         print("ERROR: timed out waiting for BROM.")
         return 1
     f, port = result
+    jedec = f.get_flash_jedec()
+    if not jedec or jedec[2] != 0x16:
+        f.close()
+        print("ERROR: expected a 4 MiB F7. For F13 use tools/f13_setup.py.")
+        return 1
     print(f"BROM sync OK on {port}.")
 
     ts = time.strftime("%Y%m%d_%H%M%S")
@@ -228,6 +233,9 @@ def main() -> int:
                         print("ERROR: could not re-enter BROM to resume.")
                         return 1
                     f, port = result
+                    if f.get_flash_jedec() != jedec:
+                        print("ERROR: flash identity changed while resuming.")
+                        return 1
     finally:
         f.close()
 

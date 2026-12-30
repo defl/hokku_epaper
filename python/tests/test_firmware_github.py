@@ -104,6 +104,23 @@ def test_available_firmware_includes_prereleases(stub_get):
     assert all(not (r.model_id == "bigme_f7" and r.download_url.endswith("wrongext")) for r in got)
 
 
+def test_f13_diagnostic_assets_never_compete_with_production(monkeypatch):
+    assets = [
+        {"name": f"hokku-bigme_f13-1.3.0{suffix}.img", "browser_download_url": "https://x/img"}
+        for suffix in (
+            "-guarded",
+            "-trial",
+            "-trial-network",
+            "-trial-watchdog",
+            "-trial-panel",
+            "",
+        )
+    ]
+    monkeypatch.setattr(firmware_github, "list_releases", lambda repo: [{"assets": assets}])
+    got = firmware_github.available_firmware(REPO, include_prereleases=True)
+    assert [r.asset_name for r in got] == ["hokku-bigme_f13-1.3.0.img"]
+
+
 def test_list_releases_rejects_error_object(monkeypatch):
     monkeypatch.setattr(
         firmware_github,

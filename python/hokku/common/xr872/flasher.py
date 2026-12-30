@@ -6,7 +6,7 @@ Protocol reverse-engineered from the phoenixMC Linux ELF binary (x86-64).
 Full command set:
   identify  — sync and print flash ID
   read      — read arbitrary flash range to file
-  dump      — dump entire 8 MB flash
+  dump      — dump the F7's 4 MiB flash (for F13 use tools/f13_setup.py)
   erase     — erase one flash sector
   reboot    — trigger firmware SysReboot (must already be in BROM mode)
 
@@ -249,6 +249,30 @@ def frame_writesector(addr: int, data: bytes) -> bytes:
 class XR872Flasher:
     """Communicate with the XR872AT BROM over serial."""
 
+    # Optional monotonic cutoff supplied by the F13 installer. A session
+    # close to its cutoff must not begin another destructive command.
+    deadline: Optional[float] = None
+
+    def require_time(self, reserve: float = 0) -> None:
+        if self.deadline is not None and self.deadline - time.monotonic() <= reserve:
+            raise TimeoutError(
+                "USB session time exhausted; inspect in a new session before resuming"
+            )
+
+    def _transmit(self, data: bytes) -> None:
+        if self.deadline is None:
+            self.ser.write(data)
+            self.ser.flush()
+            return
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("USB deadline reached before transmission")
+        self.ser.write_timeout = min(2.0, left)
+        # tcdrain/flush has no bounded timeout. The ROM reply below is the
+        # completion barrier; do not risk waiting on a stalled driver first.
+        if self.ser.write(data) != len(data):
+            raise OSError("Short serial write; stop and inspect before resuming")
+
     def __init__(
         self,
         port: str = DEFAULT_PORT,
@@ -286,6 +310,8 @@ class XR872Flasher:
         """Read exactly n bytes within timeout seconds."""
         buf = b""
         deadline = time.monotonic() + timeout
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         while len(buf) < n:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -301,8 +327,7 @@ class XR872Flasher:
         self.ser.reset_input_buffer()
         for i in range(attempts):
             self._log(f"sync {i + 1}/{attempts}: → 0x55")
-            self.ser.write(bytes([SYNC_BYTE]))
-            self.ser.flush()
+            self._transmit(bytes([SYNC_BYTE]))
             # Read bytes until we see "OK" or the per-attempt timeout expires
             buf = b""
             deadline = time.monotonic() + timeout_per
@@ -322,8 +347,7 @@ class XR872Flasher:
         """Send a command frame and return the 12-byte BROM response, or None."""
         self._log(f"TX {len(frame)}B: {frame.hex()}")
         self.ser.reset_input_buffer()
-        self.ser.write(frame)
-        self.ser.flush()
+        self._transmit(frame)
         time.sleep(0.05)  # BROM needs ~20 ms to process before replying
         resp = self._read_exact(RESP_HDR_LEN, timeout=2.0)
         self._log(f"RX {len(resp)}B: {resp.hex()}")
@@ -334,7 +358,7 @@ class XR872Flasher:
 
     def _ack_ok(self, resp: Optional[bytes]) -> bool:
         """Return True if resp is a valid success response (BROM magic, status 0)."""
-        if not resp or len(resp) < 5:
+        if not resp or len(resp) != RESP_HDR_LEN:
             return False
         if resp[0:4] != BROM_MAGIC:
             self._log(f"bad magic: {resp[0:4].hex()}")
@@ -346,12 +370,20 @@ class XR872Flasher:
 
     # ── Public API ─────────────────────────────────────────────────────────
 
-    def get_flash_id(self) -> Optional[int]:
-        """Return flash manufacturer ID byte (at response[5]) or None."""
+    def get_flash_jedec(self) -> bytes | None:
+        """Read the JEDEC triplet. The 12-byte ACK is followed by a padded ID."""
         resp = self._send_cmd(frame_getflashid())
-        if not self._ack_ok(resp) or resp is None:
+        if resp is None or not self._ack_ok(resp) or int.from_bytes(resp[8:12], "big") != 4:
             return None
-        return resp[5]
+        payload = self._read_exact(4)
+        if len(payload) != 4 or payload[3] != 0 or payload[0] in (0, 255):
+            return None
+        return payload[:3]
+
+    def get_flash_id(self) -> Optional[int]:
+        """Manufacturer byte of the flash ID, not byte 5 of the BROM ACK."""
+        jedec = self.get_flash_jedec()
+        return jedec[0] if jedec else None
 
     def sys_reboot(self) -> bool:
         return self._ack_ok(self._send_cmd(frame_sysreboot()))
@@ -386,6 +418,7 @@ class XR872Flasher:
 
     def erase_flash(self, addr: int, etype: int = ERASE_TYPE_64K) -> bool:
         """Erase flash at addr. etype 0x03 = 64 KB block, 0x01 = 4 KB sector."""
+        self.require_time(20)
         return self._ack_ok(self._send_cmd(frame_eraseflash(addr, etype)))
 
     def write_sector(self, addr: int, data: bytes) -> bool:
@@ -394,6 +427,7 @@ class XR872Flasher:
         Protocol: send 23-byte header → recv 12-byte ACK → send data → recv final ACK.
         """
         assert len(data) % 512 == 0
+        self.require_time(12)
         header = frame_writesector(addr, data)
         # Send header, wait for ACK
         resp = self._send_cmd(header)
@@ -402,8 +436,7 @@ class XR872Flasher:
             return False
         # Stream data to BROM
         self._log(f"TX data {len(data)}B @ 0x{addr:08X}")
-        self.ser.write(data)
-        self.ser.flush()
+        self._transmit(data)
         # Wait for final ACK (flash program can take a while per sector)
         bps = self.ser.baudrate / 10.0
         timeout = (len(data) / bps) * 2.0 + 10.0
@@ -422,11 +455,11 @@ class XR872Flasher:
             return False
         print("  Sync OK")
 
-        flash_id = self.get_flash_id()
-        if flash_id is None:
-            print("ERROR: GetFlashId failed")
+        jedec = self.get_flash_jedec()
+        if not jedec or jedec[2] != 0x16:
+            print("ERROR: this CLI requires a 4 MiB F7. For F13 use tools/f13_setup.py.")
             return False
-        print(f"  Flash manufacturer ID: 0x{flash_id:02X}")
+        print(f"  Flash JEDEC ID: {jedec.hex()}")
 
         if fast and self.ser.baudrate != FAST_BAUD:
             print(f"  Switching to {FAST_BAUD} baud...")
@@ -546,7 +579,7 @@ def cmd_dump(args) -> int:
         if not f.connect():
             return 1
 
-        outfile = args.output or "flash_full_8mb.bin"
+        outfile = args.output or "flash_full_4mb.bin"
         print(f"Dumping {FLASH_SIZE // 1024 // 1024} MB flash to {outfile}...")
 
         with open(outfile, "wb") as fh:

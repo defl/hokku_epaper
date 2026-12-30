@@ -8,13 +8,15 @@
 
 int read_resp_header_str(HTTP_SESSION_HANDLE h, const char *name, char *out, size_t outsz)
 {
-    char   v[64];
-    UINT32 len = sizeof(v);
+    /* A 63-byte screen name plus the header name and CRLF exceeds 64. */
+    char   v[128];
+    UINT32 len = sizeof(v) - 1;
     int    ok = 0;
 
     out[0] = '\0';
-    HTTPClientFindFirstHeader(h, (char *)name, v, &len);
-    len = sizeof(v);
+    if (HTTPClientFindFirstHeader(h, (char *)name, v, &len) != HTTP_CLIENT_SUCCESS)
+        return 0;
+    len = sizeof(v) - 1;
     if (HTTPClientGetNextHeader(h, v, &len) == HTTP_CLIENT_SUCCESS) {
         char *p = strchr(v, ':');
         p = p ? p + 1 : v;

@@ -161,6 +161,11 @@ After editing the config file, restart the server (`systemctl restart hokku-serv
 - To actually use a downloaded (or older) version, **pin** it from the version dropdown next to the model. Betas are never selected automatically; you must pin one deliberately. Choose *Auto (bundled / newest stable)* to unpin and return to the default.
 - Pinning takes effect the next time a screen is updated: over the air (the per-screen *Update firmware on next refresh* toggle) or with *Flash a screen* over USB.
 
+**Bigme F13 (experimental)** — the package includes the production image.
+Use [local USB setup](screens/bigme_f13/README.md) for initial installation.
+The [first wireless update](screens/bigme_f13/README.md#first-wireless-update)
+replaces the onboard factory app. Keep this frame’s own verified backup.
+
 ---
 
 ## 2. The frame itself

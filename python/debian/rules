@@ -4,6 +4,10 @@ export PYBUILD_SYSTEM=pyproject
 %:
 	dh $@ --with python3 --buildsystem=pybuild
 
+# Enforce the same firmware selection for direct, Docker and CI builds.
+execute_after_dh_install:
+	python3 ../tools/release_firmware.py stage debian/hokku-server/usr/share/hokku-server/firmware
+
 # Don't let dh_python3 turn pyproject.toml's dependencies (which include pip-only
 # packages such as esptool/numba, installed by postinst) into apt Depends. esptool
 # maps to a Debian package that's absent from many apt sources, which made the .deb

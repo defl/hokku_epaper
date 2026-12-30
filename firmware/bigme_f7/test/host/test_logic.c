@@ -1,5 +1,7 @@
 /*
- * test_logic.c — host-side unit tests for pure logic in hokku_config.c/main.c:
+ * test_logic.c — host-side unit tests for the shared XR872 application
+ * (firmware/common/xr872/hokku_app.c) as built for the Bigme F7, plus
+ * hokku_config.c and the F7's board.c:
  *   - hokku_xip_offset          (per-slot XIP flash offset arithmetic)
  *   - hokku_should_sleep        (power-mode decision)
  *   - read_resp_header_uint/str (HTTP response header parsing)
@@ -44,7 +46,7 @@
 #include <stdbool.h>
 
 /* ── Mock headers (included before #define static; paths mirror the real
- *    XR872 SDK tree so main.c's own #include lines resolve unchanged) ──── */
+ *    XR872 SDK tree so hokku_app.c's own #include lines resolve unchanged) ──── */
 #include "mocks/kernel/os/os.h"
 #include "mocks/common/framework/platform_init.h"
 #include "mocks/common/framework/net_ctrl.h"
@@ -57,6 +59,8 @@
 #include "mocks/lwip/ip_addr.h"
 #include "mocks/image/image.h"
 #include "mocks/image/fdcm.h"
+#include "mocks/image/flash.h"
+#include "mock_image.h"     /* AWIH images in the mock flash (common/xr872/test) */
 #include "mocks/ota/ota.h"
 #include "mocks/driver/chip/hal_wdg.h"
 #include "mocks/driver/chip/hal_adc.h"
@@ -67,13 +71,13 @@
 
 /* ── Expose all static functions/globals from the firmware source ───────
  * #define static must come AFTER the mock headers so their own static-inline
- * mock functions keep their intended storage class. main.c defines its own
+ * mock functions keep their intended storage class. hokku_app.c defines its own
  * `int main(void)`; rename it so it doesn't collide with this file's. */
 #define static
 #define main hokku_main_unused
 
 #include "../../../common/xr872/hokku_config.c"
-#include "../../led.c"    /* led_usb_present() -> _mock_gpio, shared with main.c below */
+#include "../../led.c"    /* led_usb_present() -> _mock_gpio, shared with hokku_app.c */
 #include "../../../common/all/firmware_url.c"  /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/backoff.c"       /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/fetch_outcome.c"  /* shared reply decision */
@@ -87,14 +91,16 @@
 #include "../../../common/all/screen_ident.c"  /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/interactive.c"   /* SoC-agnostic (shared with ESP32) */
 #include "../../../common/all/logbuf.c"        /* SoC-agnostic (shared with ESP32) */
-/* Shared XR872 code (firmware/common/xr872) — included before main.c so its
- * (now non-static) symbols are defined when main.c references them. */
+/* Define the shared helpers before including the application. */
 #include "../../../common/xr872/log.c"         /* hlog + POST-body accessors */
 #include "../../../common/xr872/clock.c"       /* hokku_clock_set/now */
 #include "../../../common/xr872/http_util.c"   /* read_resp_header_uint/str */
 #include "../../../common/xr872/pm.c"          /* hokku_hibernate */
 #include "../../../common/xr872/state.c"       /* persistent runtime state */
-#include "../../main.c"
+#include "../../../common/all/image_marker.c"  /* OTA image identity markers */
+#include "../../../common/xr872/image_target.c" /* slot window + OTA image check */
+#include "../../board.c"                       /* hokku_battery_mv */
+#include "../../../common/xr872/hokku_app.c"   /* the shared application */
 
 #undef main
 #undef static
@@ -104,18 +110,12 @@
  * Caught by cppcheck's autoVariables check, not by the tests themselves (the
  * stack slot happens to survive long enough within a single call to pass). */
 
-/* Hardware I/O stubs: epd.c is pure SPI/GPIO bit-banging (documented gap
- * above, not unit tested), but its symbols are referenced (address-taken/
- * called) inside do_refresh()/refresh_thread_fn(), which ARE compiled into
- * this translation unit even though this file never calls them — so the
- * linker still needs definitions. Also heap_get_space/pm_start/
- * HAL_Flash_Init/HAL_Xip_Init/platform_cache_init, which main.c declares
- * via bare `extern` (no header, so no mock header covers them). */
-void epd_send_cmd(uint8_t cmd) { (void)cmd; }
+/* Hardware stubs. Panel GPIO timing is outside this host test. */
 void epd_send_data(uint8_t data) { (void)data; }
 void epd_init(void) { }
 static int _mock_epd_refresh_calls;
-void epd_refresh(void) { _mock_epd_refresh_calls++; }
+int epd_begin_frame(void) { return 1; }
+int epd_refresh(void) { _mock_epd_refresh_calls++; return 1; }
 static int  _mock_epd_text_calls;
 static char _mock_epd_text[HOKKU_MSG_MAX];
 void epd_show_text(const char *msg)
@@ -544,7 +544,7 @@ static void test_ota_guard_rejects_when_no_ota_param(void)
 {
     reset_all_mocks();
     _mock_image_ota_param = NULL;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0, "ota_guard: refuses when image_get_ota_param() is NULL");
 }
 static void test_ota_guard_rejects_write_below_bootloader(void)
@@ -556,7 +556,7 @@ static void test_ota_guard_rejects_write_below_bootloader(void)
     g_test_iop.img_max_size = 100;
     _mock_image_running_seq = 0; /* upd = 1 */
     _mock_image_ota_param = &g_test_iop;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0,
           "ota_guard: refuses a write target below the bootloader");
 }
@@ -569,7 +569,7 @@ static void test_ota_guard_rejects_write_past_config_partition(void)
     g_test_iop.img_max_size = 2000; /* 2000*1024 pushes the end past 0x300000 */
     _mock_image_running_seq = 0;
     _mock_image_ota_param = &g_test_iop;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0,
           "ota_guard: refuses a write whose end runs into the config partition");
 }
@@ -583,7 +583,7 @@ static void test_ota_guard_allows_seq0_to_seq1_direction(void)
     _mock_image_running_seq = 0; /* running seq0 -> writes slot1 */
     _mock_image_ota_param = &g_test_iop;
     _mock_ota_init_result = OTA_STATUS_ERROR; /* stop right after the guard passes */
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 1,
           "ota_guard: allows the seq0->seq1 direction (running seq0 writes slot1)");
 }
@@ -597,7 +597,7 @@ static void test_ota_guard_allows_seq1_to_seq0_direction(void)
     _mock_image_running_seq = 1; /* running seq1 -> writes slot0 */
     _mock_image_ota_param = &g_test_iop;
     _mock_ota_init_result = OTA_STATUS_ERROR;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 1,
           "ota_guard: allows the seq1->seq0 direction, addr==bl_size boundary included");
 }
@@ -1145,21 +1145,22 @@ static void test_ota_refused_while_pending(void)
     g_test_iop.img_max_size = 1500;
     _mock_image_ota_param = &g_test_iop;
     g_ota_pending = 1;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0 && _mock_epd_text_calls == 0,
           "ota: refused while this image is unconfirmed (the other slot is its rollback)");
 }
 
 static void test_ota_success_marks_new_slot_pending(void)
 {
+    static const char f7_img[] = "code\0HOKKU_TARGET:bigme_f7;\0HOKKU_TRIAL:0;\0data";
+
     reset_all_mocks();
-    memset(&g_test_iop, 0, sizeof(g_test_iop));
-    g_test_iop.bl_size = 0x8000;
-    g_test_iop.addr[1] = 0x181000;
-    g_test_iop.img_max_size = 1500;
+    mock_image_layout(&g_test_iop);
+    mock_image_write(&g_test_iop, 1, f7_img, sizeof(f7_img));
+    _mock_fdcm_open_fail = 0;
     _mock_image_ota_param = &g_test_iop;
     _mock_image_running_seq = 0;                  /* writes slot 1 */
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(hokku_state_get()->ota_pending == 2 && _mock_ota_reboot_called == 1,
           "ota: the new slot is marked unconfirmed before the reboot");
     CHECK(strcmp(_mock_epd_text, HOKKU_MSG_OTA_DONE) == 0 && _mock_epd_text_calls == 2,
@@ -1167,10 +1168,57 @@ static void test_ota_success_marks_new_slot_pending(void)
 
     reset_all_mocks();
     _mock_image_ota_param = &g_test_iop;
+    hokku_do_ota("1.0", false);
+    CHECK(!_mock_ota_verify_image_called && !_mock_ota_reboot_called &&
+          !hokku_state_get()->ota_pending && strstr(_mock_epd_text, "(state)"),
+          "ota: missing state store must not select an untracked image");
+
+    reset_all_mocks();
+    _mock_image_ota_param = &g_test_iop;
     _mock_ota_get_image_result = OTA_STATUS_ERROR;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(hokku_state_get()->ota_pending == 0 && strstr(_mock_epd_text, "(download)"),
           "ota: a failed download leaves nothing pending and says so");
+}
+
+/* The F7 still installs an image built before the markers existed, but never
+ * one marked for another screen or a trial image, in either slot direction.
+ * Returns 1 when the written slot was selected (ota_verify_image ran). */
+static int ota_with_image(image_seq_t running, const void *img, uint32_t len)
+{
+    reset_all_mocks();
+    mock_image_layout(&g_test_iop);
+    mock_image_write(&g_test_iop, (image_seq_t)((running + 1) % IMAGE_SEQ_NUM), img, len);
+    _mock_fdcm_open_fail = 0;
+    _mock_image_ota_param = &g_test_iop;
+    _mock_image_running_seq = running;
+    hokku_do_ota("1.0", false);
+    return _mock_ota_verify_image_called;
+}
+
+static void test_ota_image_identity(void)
+{
+    static const char old_f7[] = "code\0no markers in older images\0";
+    static const char f13[]    = "HOKKU_TARGET:bigme_f13;\0HOKKU_TRIAL:0;\0";
+    static const char trial[]  = "HOKKU_TARGET:bigme_f7;\0HOKKU_TRIAL:1;\0";
+
+    CHECK(ota_with_image(0, old_f7, sizeof(old_f7)) == 1 &&
+          ota_with_image(1, old_f7, sizeof(old_f7)) == 1,
+          "ota: an unmarked (older) F7 image is still installed, both directions");
+    CHECK(ota_with_image(1, f13, sizeof(f13)) == 0 && ota_with_image(0, f13, sizeof(f13)) == 0,
+          "ota: an image marked for the Bigme F13 is refused before the slot is selected");
+    CHECK(_mock_image_set_cfg_call_count == 0 && hokku_state_get()->ota_pending == 0 &&
+          strstr(_mock_epd_text, "(check)") != NULL,
+          "ota: a refused image changes neither the boot cfg nor the state");
+    CHECK(ota_with_image(0, trial, sizeof(trial)) == 0, "ota: a trial image is refused");
+
+    reset_all_mocks();
+    mock_image_layout(&g_test_iop);
+    mock_image_write(&g_test_iop, 1, old_f7, sizeof(old_f7));
+    ((section_header_t *)&_mock_flash[0x181000])->header_chksum = 0xDEAD;
+    _mock_image_ota_param = &g_test_iop;
+    hokku_do_ota("1.0", false);
+    CHECK(_mock_ota_verify_image_called == 0, "ota: an image with a corrupt app header is refused");
 }
 
 int main(void)
@@ -1265,6 +1313,7 @@ int main(void)
     test_not_pending_fetches_once();
     test_ota_refused_while_pending();
     test_ota_success_marks_new_slot_pending();
+    test_ota_image_identity();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return (g_fail > 0) ? 1 : 0;

@@ -50,17 +50,16 @@ verified.
 
 ## Bigme F7
 
-The cheapest way into Hokku at around **$99**, and the only non-ESP32 frame
-supported: it runs an
+The cheapest way into Hokku at around **$99**. It runs an
 **XRADIOTECH XR872AT**, which took a full reverse-engineering effort to support
 (see the [reverse-engineering overview](screens/bigme_f7/reverse_engineering_overview.md)).
 Custom firmware, A/B OTA updates, battery reporting and mDNS all work — proven
 end-to-end on real hardware.
 
-**Any F7 variant works.** Bigme sells the F7, F7 Lite, F7 Plus, F7 Pro, F7 Max,
-F7 Ultra, F7 SE and F7+ — per the manufacturer's own FCC equivalence letter
-(FCC ID `2A8EM-F7`) these **share identical PCB and hardware** and differ only by
-sales region. Buy whichever variant is cheapest or available where you are.
+**Check the model and resolution.** The same USB bridge is used in other
+Bigme frames. The [1024×600 F7 Pro](https://github.com/defl/hokku_epaper/issues/83)
+and [1200×1600 F13](screens/bigme_f13/README.md) are not the 800×480 F7.
+Do not use the F7 bootstrap on them.
 
 | Retailer | Listing | Price |
 |----------|---------|------:|
@@ -78,6 +77,15 @@ the usual marketplaces.
 > documented in [restore to stock](screens/bigme_f7/restore_to_stock.md), but
 > treat this as a one-way trip unless you're comfortable with the recovery
 > procedure.
+
+---
+
+## Bigme F13 (experimental)
+
+The [13.3" F13](screens/bigme_f13/README.md) shares the F7's USB bridge and
+XR872 family, but uses an 8 MiB flash and a dual-controller 1200×1600 panel.
+Its server model is `bigme_f13`. Use only the F13 procedure; the F7 and
+Huessen installers are incompatible. This is not yet a buying recommendation.
 
 ---
 

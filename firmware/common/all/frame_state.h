@@ -30,6 +30,10 @@ typedef struct {
     bool        cal_known;        /* whether cal_ppm carries a value */
     int         cal_ppm;          /* deep-sleep drift correction, ppm; OMITTED when !cal_known */
     bool        wifi_cached;      /* last connect used the fast-reconnect cache */
+    bool        ota_blocked;      /* no safe update target */
+    bool        ota_trial;        /* first poll is not proof of a successful update */
+    bool        ota_oem;          /* updating would replace the onboard factory copy */
+    unsigned    running_slot;     /* 1 + physical slot; zero when not reported */
 } frame_state_t;
 
 /* A battery reading outside this range is a failed or floating ADC read, not a
@@ -39,7 +43,7 @@ typedef struct {
 #define HOKKU_BATT_MV_MAX  4500
 
 /* Serialise fs into buf (truncated to buflen) as the X-Frame-State JSON object.
- * Always emits "ota":1 (the firmwares are OTA-capable). bat_mv is omitted when
+ * Emits "ota":0 while an update would be unsafe. bat_mv is omitted when
  * it is not a plausible reading (see above). */
 void frame_state_build(char *buf, size_t buflen, const frame_state_t *fs);
 

@@ -106,6 +106,12 @@ def available_firmware(repo: str, *, include_prereleases: bool) -> list[RemoteFi
             # hokku-bigme_f7-x.bin, say, is not a real F7 image).
             if firmware_registry.firmware_ext(m.group("model")) != m.group("ext"):
                 continue
+            # A tag can contain the production image and diagnostic USB builds.
+            # Never advertise a trial, or let a fetch by tag pick one first.
+            if m.group("model") == "bigme_f13" and re.search(
+                r"-(?:trial|guarded)(?:-|$)", m.group("version")
+            ):
+                continue
             url = asset.get("browser_download_url")
             if not url:
                 continue

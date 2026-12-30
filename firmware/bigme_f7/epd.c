@@ -237,14 +237,19 @@ void epd_init(void)
     epd_run_init_sequence();
 }
 
+int epd_begin_frame(void)
+{
+    epd_send_cmd(0x10);  /* DTM: data start transmission */
+    return 1;
+}
+
 /*
- * Complete display refresh. Call after streaming 192000 bytes via
- * epd_send_cmd(0x10) + epd_send_data() × 192000.
+ * Complete display refresh. Call after epd_begin_frame() and 192000 bytes.
  *
  * Sequence from send_image_data fn at 0x0020736C in original firmware:
  *   PON → wait_busy → BTST(pre-refresh) → DRF → wait_busy(~30s) → POF → wait_busy
  */
-void epd_refresh(void)
+int epd_refresh(void)
 {
     epd_send_cmd(0x04);                              /* PON: power on */
     epd_wait_busy();
@@ -260,6 +265,7 @@ void epd_refresh(void)
     epd_send_cmd(0x02);                              /* POF: power off */
     epd_send_data(0x00);
     epd_wait_busy();
+    return 1;
 }
 
 /*
@@ -272,7 +278,7 @@ void epd_show_text(const char *msg)
 {
     static uint8_t row[EPD_WIDTH / 2];
 
-    epd_send_cmd(0x10);                              /* DTM: data start transmission */
+    epd_begin_frame();
     for (int y = 0; y < EPD_HEIGHT; y++) {
         text_render_row(row, EPD_WIDTH, EPD_HEIGHT, y, HOKKU_MSG_X, HOKKU_MSG_Y, msg,
                         HOKKU_MSG_COLOR, HOKKU_MSG_BG, HOKKU_MSG_SCALE);

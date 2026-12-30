@@ -2,7 +2,7 @@
 
 The flashable blob is a single AWIH ``xr_system.img``; the release artifact is
 ``hokku-bigme_f7-<version>.img`` (the filename carries the version — the build
-names it from ``firmware/bigme_f7/main.c`` ``FIRMWARE_VERSION``, see
+names it from ``firmware/bigme_f7/hokku_version.h`` ``FIRMWARE_VERSION``, see
 ``firmware/bigme_f7/ci-build.sh``). It is served **verbatim**: the device's OTA
 client discards the leading bootloader itself and writes the rest into its inactive
 A/B slot, so there is no header parsing or slicing here.

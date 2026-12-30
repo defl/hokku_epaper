@@ -127,7 +127,9 @@ The package creates a default config at `/var/lib/hokku/config.json` on first st
 
 ### 1.3 Flash and configure the frame
 
-This covers the ESP32 frames (Hokku / Huessen and Seeed reTerminal E1004). If your server runs on the machine the frame plugs into, **Flash a screen** in the web app does all of this for you. The Bigme F7 is only installed that way — see [Bigme F7 bootstrap](screens/bigme_f7/bootstrap.md).
+This section covers the ESP32 frames (Hokku / Huessen and Seeed reTerminal E1004). If your server runs on the machine the frame plugs into, **Flash a screen** in the web app does all of this for you.
+
+For Bigme, follow the [F7 bootstrap](screens/bigme_f7/bootstrap.md) or the [experimental F13 guide](screens/bigme_f13/README.md). The F13 production image is bundled, but initial USB setup runs locally, not in the browser. The same USB ID is used by both models.
 
 **Prerequisites**
 

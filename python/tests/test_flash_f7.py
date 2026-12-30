@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from hokku.common.xr872.identity import StockIdentity
 from hokku.common.xr872.slots import OTA_ADDR, build_fdcm, inactive_slot
 from hokku.screens import huessen_epf1301
 from hokku.screens.bigme_f7 import bootstrap as bigme_bootstrap
@@ -32,6 +33,21 @@ def _client(state: AppState, tmp_path: Path):
     app = create_app(state, config_path=tmp_path / "cfg.json", template_folder=None)
     app.config["TESTING"] = True
     return app.test_client()
+
+
+@pytest.fixture(autouse=True)
+def silent_frame(monkeypatch):
+    """No real serial port in tests: the F7 preflight's identity probe sees a frame
+    that does not answer (asleep, or on Hokku firmware). Tests that need a stock
+    answer override this."""
+    calls: list[str] = []
+
+    def _identify(port):
+        calls.append(port)
+        return None
+
+    monkeypatch.setattr(flashing, "identify_attached_stock", _identify)
+    return calls
 
 
 def _wait_state(mgr: flashing.FlashJobManager, target: str, timeout: float = 3.0) -> dict:
@@ -140,6 +156,125 @@ def test_cancel_with_no_job_is_false():
     assert flashing.FlashJobManager().cancel() is False
 
 
+# ── F7 preflight: refuse a frame that is not an F7 ────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        StockIdentity(model_id="bigme_f13", firmware_version="2.2.8"),
+        StockIdentity(model_id="bigme_f7pro", firmware_version="1.0.0"),
+        StockIdentity(model_id=None, firmware_version="9.9.9"),  # unknown serial prefix
+    ],
+)
+def test_start_f7_refuses_a_frame_identifying_as_another_model(monkeypatch, identity):
+    monkeypatch.setattr(flashing, "identify_attached_stock", lambda port: identity)
+    wrote = []
+    monkeypatch.setattr(flashing.f7_bootstrap, "bootstrap_device", lambda *a, **k: wrote.append(1))
+    mgr = flashing.FlashJobManager()
+    mgr.start_f7("COM7", Path("a.img"))
+    st = _wait_state(mgr, "error")
+    assert st["state"] == "error"
+    assert "not a Bigme F7" in st["error"] and "Nothing was written" in st["error"]
+    assert wrote == []  # the bootstrap (BROM entry + write) never ran
+
+
+def test_start_f7_proceeds_for_a_stock_f7(monkeypatch):
+    monkeypatch.setattr(
+        flashing,
+        "identify_attached_stock",
+        lambda port: StockIdentity(model_id="bigme_f7", firmware_version="3.1.0"),
+    )
+    monkeypatch.setattr(flashing.f7_bootstrap, "bootstrap_device", lambda *a, **k: {"ok": True})
+    mgr = flashing.FlashJobManager()
+    mgr.start_f7("COM7", Path("a.img"))
+    st = _wait_state(mgr, "done")
+    assert st["state"] == "done"
+    assert any("identifies as Bigme F7" in ln for ln in st["log"])
+
+
+def test_start_f7_aborts_when_preflight_cannot_open_the_port(monkeypatch):
+    def _broken(port):
+        raise OSError("port busy")
+
+    monkeypatch.setattr(flashing, "identify_attached_stock", _broken)
+    wrote = []
+    monkeypatch.setattr(flashing.f7_bootstrap, "bootstrap_device", lambda *a, **k: wrote.append(1))
+    mgr = flashing.FlashJobManager()
+    mgr.start_f7("COM7", Path("a.img"))
+    st = _wait_state(mgr, "error")
+    assert "Nothing was written" in (st["error"] or "")
+    assert wrote == []
+
+
+def _f7_route_ready(tmp_path, monkeypatch, data: bytes = b"AWIH" + b"\x00" * 32):
+    img = tmp_path / "hokku-bigme_f7-1.2.2.img"
+    img.write_bytes(data)
+    monkeypatch.setattr(bigme_bootstrap, "tooling_available", lambda: True)
+    monkeypatch.setattr("hokku.screens.bigme_f7.firmware_image_file", lambda: img)
+    started = []
+    monkeypatch.setattr(
+        flashing.f7_bootstrap, "bootstrap_device", lambda *a, **k: started.append(1)
+    )
+    return started
+
+
+@pytest.mark.parametrize("confirm", [None, "", "bigme_f13", "huessen_epf1301", True])
+def test_route_start_f7_requires_positive_f7_confirmation(
+    app_config, tmp_path, monkeypatch, silent_frame, confirm
+):
+    started = _f7_route_ready(tmp_path, monkeypatch)
+    state = _bare_state(app_config)
+    client = _client(state, tmp_path)
+    body = {"port": "COM7"}
+    if confirm is not None:
+        body["confirm_model"] = confirm
+    r = client.post("/hokku/api/flash/start_f7", json=body)
+    assert r.status_code == 400
+    assert state.flash_jobs.status() is None  # no job, no serial traffic at all
+    assert silent_frame == [] and started == []
+
+
+def test_route_start_f7_f13_confirmation_points_at_the_cli(app_config, tmp_path, monkeypatch):
+    _f7_route_ready(tmp_path, monkeypatch)
+    client = _client(_bare_state(app_config), tmp_path)
+    r = client.post(
+        "/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f13"}
+    )
+    assert r.status_code == 400
+    assert "tools/f13_setup.py" in r.get_json()["error"]
+
+
+def test_route_start_f7_refuses_an_f13_image_named_as_f7(app_config, tmp_path, monkeypatch):
+    # A renamed F13 build: AWIH magic, but its target marker names the F13.
+    started = _f7_route_ready(
+        tmp_path,
+        monkeypatch,
+        data=b"AWIH" + b"\x00" * 60 + b"HOKKU_TARGET:bigme_f13;\x00" + b"\x00" * 32,
+    )
+    state = _bare_state(app_config)
+    client = _client(state, tmp_path)
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
+    assert r.status_code == 503
+    assert state.flash_jobs.status() is None and started == []
+
+
+def test_route_start_f7_e2e_refuses_a_stock_f13(app_config, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        flashing,
+        "identify_attached_stock",
+        lambda port: StockIdentity(model_id="bigme_f13", firmware_version="2.2.8"),
+    )
+    started = _f7_route_ready(tmp_path, monkeypatch)
+    state = _bare_state(app_config)
+    client = _client(state, tmp_path)
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
+    assert r.status_code == 200  # accepted; the job's preflight does the refusing
+    st = _wait_state(state.flash_jobs, "error")
+    assert "Bigme F13" in st["error"] and "not a Bigme F7" in st["error"]
+    assert started == []
+
+
 # ── routes ────────────────────────────────────────────────────────────────────
 
 
@@ -158,7 +293,7 @@ def test_route_start_f7_requires_port(app_config, tmp_path, monkeypatch):
 def test_route_start_f7_503_without_tooling(app_config, tmp_path, monkeypatch):
     monkeypatch.setattr(bigme_bootstrap, "tooling_available", lambda: False)
     client = _client(_bare_state(app_config), tmp_path)
-    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7"})
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
     assert r.status_code == 503
 
 
@@ -166,7 +301,7 @@ def test_route_start_f7_503_without_image(app_config, tmp_path, monkeypatch):
     monkeypatch.setattr(bigme_bootstrap, "tooling_available", lambda: True)
     monkeypatch.setattr("hokku.screens.bigme_f7.firmware_image_file", lambda: None)
     client = _client(_bare_state(app_config), tmp_path)
-    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7"})
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
     assert r.status_code == 503
 
 
@@ -189,14 +324,19 @@ def test_route_start_f7_starts_and_is_single_slot(app_config, tmp_path, monkeypa
     state = _bare_state(app_config)
     client = _client(state, tmp_path)
 
-    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7"})
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
     assert r.status_code == 200
     assert "job_id" in r.get_json()
 
     # a device scan is refused while flashing
     assert client.get("/hokku/api/flash/devices").status_code == 409
     # a second F7 start is refused
-    assert client.post("/hokku/api/flash/start_f7", json={"port": "COM7"}).status_code == 409
+    assert (
+        client.post(
+            "/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"}
+        ).status_code
+        == 409
+    )
 
     # cancel via the route, then the job ends in error("cancelled")
     assert client.post("/hokku/api/flash/cancel").get_json()["cancelled"] is True
@@ -517,6 +657,7 @@ def test_route_start_f7_builds_provision(app_config, tmp_path, monkeypatch):
         "/hokku/api/flash/start_f7",
         json={
             "port": "COM7",
+            "confirm_model": "bigme_f7",
             "wifi_ssid1": "Net",
             "wifi_pass1": "pw",
             "screen_name": "kitchen",
@@ -547,7 +688,7 @@ def test_route_start_f7_no_provision_when_blank(app_config, tmp_path, monkeypatc
     monkeypatch.setattr(flashing.f7_bootstrap, "bootstrap_device", fake_bootstrap)
     state = _bare_state(app_config)
     client = _client(state, tmp_path)
-    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7"})
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
     assert r.status_code == 200
     _wait_state(state.flash_jobs, "done")
     assert captured["provision"] is None
@@ -576,7 +717,12 @@ def test_route_start_f7_remembers_wifi_credentials(app_config, tmp_path, monkeyp
 
     r = client.post(
         "/hokku/api/flash/start_f7",
-        json={"port": "COM7", "wifi_ssid1": "Net", "wifi_pass1": "secret"},
+        json={
+            "port": "COM7",
+            "confirm_model": "bigme_f7",
+            "wifi_ssid1": "Net",
+            "wifi_pass1": "secret",
+        },
     )
     assert r.status_code == 200
     _wait_state(state.flash_jobs, "done")
@@ -596,7 +742,7 @@ def test_route_start_f7_without_wifi_keeps_remembered_credentials(
     state = _bare_state(cfg)
     client = _client(state, tmp_path)
 
-    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7"})
+    r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", "confirm_model": "bigme_f7"})
     assert r.status_code == 200
     _wait_state(state.flash_jobs, "done")
     assert state.config.flash_wifi_ssid == "Net"
@@ -610,7 +756,10 @@ def test_route_start_f7_rejects_spaces(app_config, tmp_path, monkeypatch):
     monkeypatch.setattr("hokku.screens.bigme_f7.firmware_image_file", lambda: img)
     client = _client(_bare_state(app_config), tmp_path)
     for field in ("wifi_ssid1", "wifi_pass1", "screen_name"):
-        r = client.post("/hokku/api/flash/start_f7", json={"port": "COM7", field: "has space"})
+        r = client.post(
+            "/hokku/api/flash/start_f7",
+            json={"port": "COM7", "confirm_model": "bigme_f7", field: "has space"},
+        )
         assert r.status_code == 400, field
 
 
@@ -631,7 +780,11 @@ def test_route_start_f7_passes_local_url_through(app_config, tmp_path, monkeypat
     client = _client(state, tmp_path)
     r = client.post(
         "/hokku/api/flash/start_f7",
-        json={"port": "COM7", "image_url": "http://hokku-test.local:8080/hokku/screen/"},
+        json={
+            "port": "COM7",
+            "confirm_model": "bigme_f7",
+            "image_url": "http://hokku-test.local:8080/hokku/screen/",
+        },
     )
     assert r.status_code == 200
     _wait_state(state.flash_jobs, "done")

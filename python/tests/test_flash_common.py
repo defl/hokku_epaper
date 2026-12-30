@@ -15,6 +15,7 @@ Hardware-free: esptool/serial are never invoked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -25,6 +26,8 @@ import pytest
 
 from hokku.screens import bigme_f7, huessen_epf1301, seeedstudio_e1004
 from hokku.screens.bigme_f7 import firmware as bigme_f7_firmware
+from hokku.screens.bigme_f13 import bootstrap as f13_bootstrap
+from hokku.screens.bigme_f13 import firmware as bigme_f13_firmware
 from hokku.screens.huessen_epf1301.constants import APP_OFFSET
 from hokku.webserver import flashing
 from hokku.webserver import flask_app as flask_app_mod
@@ -292,6 +295,14 @@ def flash_client(app_config):
     return app.test_client()
 
 
+@pytest.mark.parametrize("address", [None, "127.0.0.1", "127.0.1.1", "0.0.0.0"])  # noqa: S104 - invalid suggestion, not a bind
+def test_server_url_does_not_suggest_an_unreachable_host(flash_client, monkeypatch, address):
+    # The default hostname is configured but no mDNS advert was registered.
+    monkeypatch.setattr(flask_app_mod, "_get_local_ip", lambda: address)
+    result = flash_client.get("/hokku/api/flash/server_url").get_json()
+    assert result["url"] is None and result["address"] is None and result["via"] is None
+
+
 def test_server_url_uses_local_ip(app_config, monkeypatch):
     # Force IP path: no mDNS configured, so endpoint falls back to local IP.
     cfg = replace(app_config, mdns_hostname="")
@@ -531,16 +542,88 @@ def test_firmware_bin_404_when_absent(app_config, tmp_path, monkeypatch):
 def test_firmware_bin_model_aware_dispatch(app_config, tmp_path, monkeypatch):
     monkeypatch.setattr(huessen_epf1301, "release_app_image", lambda *a, **k: b"HUESSEN")
     monkeypatch.setattr(seeedstudio_e1004, "release_app_image", lambda *a, **k: b"SEEED_IMG")
-    monkeypatch.setattr(bigme_f7, "release_app_image", lambda *a, **k: b"BIGME_IMG")
+    f7_img = tmp_path / "hokku-bigme_f7-1.0.0.img"
+    f7_img.write_bytes(b"AWIH" + b"BIGME_IMG")
+    monkeypatch.setattr(bigme_f7, "firmware_image_file", lambda: f7_img)
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
     client = _client(_bare_state(app_config), tmp_path)
     # No model -> huessen (back-compat); explicit model -> that model's bytes.
     assert client.get("/hokku/firmware.bin").data == b"HUESSEN"
     assert client.get("/hokku/firmware.bin?model=seeedstudio_e1004").data == b"SEEED_IMG"
-    assert client.get("/hokku/firmware.bin?model=bigme_f7").data == b"BIGME_IMG"
+    f7 = client.get("/hokku/firmware.bin?model=bigme_f7")
+    assert f7.data == b"AWIHBIGME_IMG"
+    assert "X-Firmware-Version" not in f7.headers
     assert (
         client.get("/hokku/firmware.bin", headers={"X-Screen-Model": "bigme_f7"}).data
-        == b"BIGME_IMG"
+        == b"AWIHBIGME_IMG"
     )
+    # No F13 build on this server: an F13 gets nothing, never the F7 image.
+    assert client.get("/hokku/firmware.bin?model=bigme_f13").status_code == 404
+
+
+def test_f13_local_setup_download_is_pinned_and_production_only(app_config, tmp_path, monkeypatch):
+    from tests.test_f13_bootstrap import make_image  # noqa: PLC0415
+
+    # Use the real validation chain, with the same synthetic loader as the USB tests.
+    monkeypatch.setattr(f13_bootstrap, "LOADER_SHA256", hashlib.sha256(b"loader").hexdigest())
+    monkeypatch.setattr(bigme_f13_firmware, "_DEV_FIRMWARE_DIR", tmp_path / "empty")
+    monkeypatch.setattr(bigme_f13_firmware, "_INSTALLED_FIRMWARE_DIR", tmp_path / "empty")
+    folder = tmp_path / "library"
+    folder.mkdir()
+    client = _client(_bare_state(replace(app_config, firmware_dir=str(folder))), tmp_path)
+    endpoint = "/hokku/api/flash/f13/image"
+    url = endpoint + "?confirm_model=bigme_f13"
+    rejected = (
+        make_image(board=b"bigme_f7"),
+        make_image(trial=True),
+        make_image(trial=True, app_tail=b"HOKKU_GUARDED:1;"),
+    )
+    for i, bad in enumerate(rejected):
+        (folder / f"hokku-bigme_f13-1.2.{i}.img").write_bytes(bad)
+    assert client.get(url).status_code == 404
+
+    candidate = folder / "hokku-bigme_f13-1.3.0.img"
+    image = make_image()
+    candidate.write_bytes(image)
+    (folder / "hokku-bigme_f13-1.4.0.img").write_bytes(make_image(app_tail=b"new"))
+    FirmwareStore(folder).set_pin("bigme_f13", "1.3.0")
+    assert client.get(endpoint).status_code == 400
+    assert client.get(endpoint + "?confirm_model=bigme_f7").status_code == 400
+    result = client.get(url)
+    assert result.data == image == client.get("/hokku/firmware.bin?model=bigme_f13").data
+    assert candidate.name in result.headers["Content-Disposition"]
+    assert result.headers["X-Image-SHA256"] == hashlib.sha256(image).hexdigest()
+    # Simulate a replaced file after resolution. Filename/metadata alone cannot admit it.
+    monkeypatch.setattr(FirmwareStore, "effective_file", lambda self, model: candidate)
+    candidate.write_bytes(make_image(trial=True))
+    assert client.get(url).status_code == 409
+
+
+def test_f13_disallows_cross_model_flash_and_download_requests(app_config, tmp_path):
+    state = _bare_state(app_config)
+    client = _client(state, tmp_path)
+    for route, body in (
+        ("start", {"screen_model": "bigme_f13"}),
+        ("start", {"confirm_model": "bigme_f13"}),
+        ("start_f7", {"confirm_model": "bigme_f7", "screen_model": "bigme_f13"}),
+    ):
+        result = client.post(f"/hokku/api/flash/{route}", json={"port": "COM7", **body})
+        assert result.status_code == 400
+    assert state.flash_jobs.status() is None
+    result = client.get(
+        "/hokku/firmware.bin?model=bigme_f7", headers={"X-Screen-Model": "bigme_f13"}
+    )
+    assert result.status_code == 400
+
+
+def test_firmware_bin_refuses_an_f13_build_named_as_f7(app_config, tmp_path, monkeypatch):
+    f13_as_f7 = tmp_path / "hokku-bigme_f7-1.0.0.img"
+    f13_as_f7.write_bytes(b"AWIH" + b"\x00" * 16 + b"HOKKU_TARGET:bigme_f13;\x00")
+    monkeypatch.setattr(bigme_f7, "firmware_image_file", lambda: f13_as_f7)
+    monkeypatch.setattr(bigme_f7, "bundled_firmware_version", lambda: "1.0.0")
+    assert flask_app_mod.firmware_registry.bundled_firmware_versions()["bigme_f7"] is None
+    client = _client(_bare_state(app_config), tmp_path)
+    assert client.get("/hokku/firmware.bin?model=bigme_f7").status_code == 404
 
 
 def test_firmware_bin_unknown_model_404(app_config, tmp_path):
@@ -592,16 +675,19 @@ def test_status_reports_per_model_firmware_versions(app_config, tmp_path, monkey
     monkeypatch.setattr(huessen_epf1301, "bundled_firmware_version", lambda *a, **k: "1.2.9")
     monkeypatch.setattr(seeedstudio_e1004, "bundled_firmware_version", lambda *a, **k: "1.2.0")
     monkeypatch.setattr(bigme_f7, "bundled_firmware_version", lambda *a, **k: "1.0.0")
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "0.1.0")
     client = _client(_bare_state(app_config), tmp_path)
     body = client.get("/hokku/api/status").get_json()
     assert body["bundled_firmware_versions"] == {
         "huessen_epf1301": "1.2.9",
         "seeedstudio_e1004": "1.2.0",
         "bigme_f7": "1.0.0",
+        "bigme_f13": "0.1.0",
     }
 
 
-def test_flash_devices_classifies_bigme_f7(app_config, tmp_path, monkeypatch):
+def test_flash_devices_reports_ch340_as_ambiguous_bigme(app_config, tmp_path, monkeypatch):
     # firmware must be present so the /flash/devices route doesn't 503.
     fw = tmp_path / "hokku-huessen_epf1301-1.2.9.bin"
     fw.write_bytes(b"\x00" * (APP_OFFSET + 256))
@@ -637,9 +723,14 @@ def test_flash_devices_classifies_bigme_f7(app_config, tmp_path, monkeypatch):
     )
     client = _client(_bare_state(app_config), tmp_path)
     devs = {d["port"]: d for d in client.get("/hokku/api/flash/devices").get_json()["devices"]}
-    assert devs["COM7"]["is_bigme_f7"] is True  # CH340 -> Bigme F7
-    assert devs["COM3"]["is_bigme_f7"] is False  # ESP32-S3 -> not F7
-    assert devs["COM12"]["is_bigme_f7"] is False  # E1004's CH340K -> not F7
+    # CH340 1A86:7523 is shared by the F7 and F13: reported as a Bigme frame with
+    # both candidates, never as one specific model.
+    assert devs["COM7"]["is_bigme_ch340"] is True
+    assert devs["COM7"]["bigme_candidates"] == ["bigme_f7", "bigme_f13"]
+    assert "is_bigme_f7" not in devs["COM7"]
+    assert devs["COM3"]["is_bigme_ch340"] is False  # ESP32-S3
+    assert devs["COM12"]["is_bigme_ch340"] is False  # E1004's CH340K
+    assert devs["COM12"]["bigme_candidates"] == []
 
 
 def test_flash_devices_scan_recognises_every_esp32_model(app_config, tmp_path, monkeypatch):
@@ -715,11 +806,304 @@ def test_ota_error_persists_across_reload(app_config):
 # ── POST /hokku/api/screens/<name>/update + serve_binary signalling ───────────
 
 
+def test_f13_guarded_to_production_keeps_history_and_requires_advertised_ota(
+    app_config, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "1.4.0")
+    state = _bare_state(replace(app_config, firmware_dir=str(tmp_path / "fw")))
+    client = _client(state, tmp_path)
+    api = "/hokku/api/screens/bigme-f13"
+    guarded = {
+        "X-Screen-Name": "bigme-f13",
+        "X-Screen-Model": "bigme_f13",
+        "X-Firmware-Version": "1.2.5",
+    }
+    before = int(time.time())
+    keep = client.get("/hokku/screen/", headers=guarded)
+    assert keep.status_code == 404
+    assert before <= int(keep.headers["X-Server-Time-Epoch"]) <= int(time.time())
+    assert client.patch(api + "/config", json={"orientation": "portrait"}).status_code == 200
+    assert client.post(api + "/rename", json={"name": "Den"}).status_code == 409
+    assert client.post(api + "/update", json={"enabled": True}).status_code == 409
+    first = client.get("/hokku/api/status").get_json()["screens"]["bigme-f13"]
+    assert first["mac"] is None and not first["renamable"] and not first["ota_capable"]
+    assert not first["nvs_override_capable"]
+
+    # Previous servers let a USB-only screen queue an update. Do not apply it
+    # on the first production poll, even after a server restart.
+    state.scheduler.set_ota_pending("bigme-f13", True)
+    state.scheduler = ServeScheduler(state.manager)
+    production = {
+        **guarded,
+        "X-Screen-Mac": "02:12:34:ab:cd:ef",
+        "X-Firmware-Version": "1.3.0",
+        "X-Battery-mV": "3770",
+        "X-Frame-State": '{"ota":0,"bat_mv":4291}',
+    }
+    client.get("/hokku/screen/", headers=production)
+    second = client.get("/hokku/api/status").get_json()["screens"]["bigme-f13"]
+    assert second["request_count"] == 2 and second["orientation"] == "portrait"
+    assert second["renamable"] and not second["ota_capable"] and not second["ota_pending"]
+    assert second["battery_mv"] == 4291 and second["battery_percent"] is None
+    assert client.post(api + "/update", json={"enabled": True}).status_code == 409
+    assert client.post(api + "/rename", json={"name": "Den"}).status_code == 200
+
+    state.scheduler = ServeScheduler(state.manager)
+    production["X-Frame-State"] = '{"ota":1}'
+    del production["X-Battery-mV"]
+    result = client.get("/hokku/screen/", headers=production)
+    assert result.headers["X-Screen-Name"] == "Den"
+    screens = client.get("/hokku/api/status").get_json()["screens"]
+    assert list(screens) == ["Den"]
+    assert screens["Den"]["request_count"] == 3 and screens["Den"]["orientation"] == "portrait"
+    assert screens["Den"]["ota_capable"] and not screens["Den"]["nvs_override_capable"]
+    assert screens["Den"]["battery_mv"] == 4291 and screens["Den"]["battery_percent"] is None
+    update = "/hokku/api/screens/Den/update"
+    assert client.post(update, json={"enabled": True}).get_json()["ota_pending"] is True
+
+    # A missing or negative capability must not inherit the last OTA flag.
+    for raw in (None, '{"ota":"0"}', '{"ota":0}'):
+        if raw is None:
+            production.pop("X-Frame-State", None)
+        else:
+            production["X-Frame-State"] = raw
+        client.get("/hokku/screen/", headers=production)
+        latest = client.get("/hokku/api/status").get_json()["screens"]["Den"]
+        assert not latest["ota_capable"] and not latest["ota_pending"]
+        assert client.post(update, json={"enabled": True}).status_code == 409
+
+
+def test_f13_ota_signal_requires_a_new_request_after_conversion(
+    app_config, tmp_path, monkeypatch, make_test_image
+):
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "1.4.0")
+    state = _bare_state(replace(app_config, firmware_dir=str(tmp_path / "fw")))
+    state.manager.set_known_models({"bigme_f13"})
+    make_test_image(Path(app_config.upload_dir) / "frame.png")
+    state.manager.sync()
+    state.manager.wait_for_idle()
+    client = _client(state, tmp_path)
+    headers = {
+        "X-Screen-Name": "bigme-f13",
+        "X-Screen-Model": "bigme_f13",
+        "X-Screen-Mac": "02:12:34:ab:cd:ef",
+        "X-Firmware-Version": "1.3.0",
+        "X-Frame-State": '{"ota":0}',
+    }
+    client.get("/hokku/screen/", headers=headers)
+    state.scheduler.set_ota_pending("bigme-f13", True)
+    headers["X-Frame-State"] = '{"ota":1}'
+    first = client.get("/hokku/screen/", headers=headers)
+    assert first.status_code == 200 and "X-Firmware-Update" not in first.headers
+    client.post("/hokku/api/screens/bigme-f13/update", json={"enabled": True})
+    next_poll = client.get("/hokku/screen/", headers=headers)
+    assert next_poll.headers["X-Firmware-Update"] == "1.4.0"
+
+
+@pytest.mark.parametrize("initial", ["1.3.0", "1.4.0"], ids=["upgrade", "reflash"])
+@pytest.mark.parametrize("factory", [False, True], ids=["paired", "factory"])
+def test_f13_waits_for_confirmed_boot_after_one_signal(
+    app_config, tmp_path, monkeypatch, make_test_image, initial, factory
+):
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "1.4.0")
+    state = _bare_state(replace(app_config, firmware_dir=str(tmp_path / "fw")))
+    state.manager.set_known_models({"bigme_f13"})
+    make_test_image(Path(app_config.upload_dir) / "frame.png")
+    state.manager.sync()
+    state.manager.wait_for_idle()
+    client = _client(state, tmp_path)
+    url = "/hokku/screen/"
+    api = "/hokku/api/screens/"
+    headers = {
+        "X-Screen-Name": "Den",
+        "X-Screen-Model": "bigme_f13",
+        "X-Screen-Mac": "02:12:34:ab:cd:ef",
+        "X-Firmware-Version": initial,
+        "X-Frame-State": '{"ota":1}',
+    }
+    body: dict[str, object] = {"enabled": True}
+    if factory:
+        headers["X-Frame-State"] = '{"ota":1,"ota_oem":1}'
+        body.update(replace_factory=True, mac=headers["X-Screen-Mac"], target="1.4.0")
+    assert client.get(url, headers=headers).status_code == 200
+    assert client.post(api + "Den/update", json=body).status_code == 200
+    state.scheduler = ServeScheduler(state.manager)
+    signal = client.get(url, headers=headers)
+    assert signal.headers["X-Firmware-Update"] == "1.4.0"
+    assert signal.headers.get("X-Replace-Factory") == ("1" if factory else None)
+    assert state.scheduler.is_ota_pending("Den")
+    assert client.post(api + "Den/rename", json={"name": "Hall"}).status_code == 200
+
+    # The first boot still uses the old name. It must not clear a previous
+    # error or acknowledge the update just because the version now matches.
+    state.scheduler.record_ota_error("Hall", "previous failure")
+    headers["X-Firmware-Version"] = "1.4.0"
+    headers["X-Frame-State"] = '{"ota":0,"ota_trial":1}'
+    trial = client.get(url, headers=headers)
+    assert trial.headers["X-Screen-Name"] == "Hall"
+    assert "X-Firmware-Update" not in trial.headers
+    assert "X-Replace-Factory" not in trial.headers
+    screen = client.get("/hokku/api/status").get_json()["screens"]["Hall"]
+    assert screen["ota_pending"] and screen["ota_awaiting_confirmation"]
+    assert not screen["ota_capable"] and screen["ota_error"] == "previous failure"
+    assert client.post(api + "Hall/update", json={"enabled": True}).status_code == 409
+
+    state.scheduler = ServeScheduler(state.manager)
+    headers["X-Screen-Name"] = "Hall"
+    for raw in ('{"ota":0,"ota_trial":1}', '{"ota":1,"ota_trial":1}'):
+        headers["X-Frame-State"] = raw
+        assert "X-Firmware-Update" not in client.get(url, headers=headers).headers
+        assert state.scheduler.is_ota_pending("Hall")
+
+    # A normal poll from the previous slot would be a rollback. A matching
+    # confirmed poll is success even when there is no fresh image to serve.
+    headers["X-Frame-State"] = '{"ota":1}'
+    with monkeypatch.context() as patch:
+        patch.setattr(state.manager, "panel_bytes_for_model_orientation", lambda *args: None)
+        before = int(time.time())
+        keep = client.get(url, headers=headers)
+        assert keep.status_code == 503 and "X-Firmware-Update" not in keep.headers
+        assert before <= int(keep.headers["X-Server-Time-Epoch"]) <= int(time.time())
+    screen = client.get("/hokku/api/status").get_json()["screens"]["Hall"]
+    assert not screen["ota_pending"] and not screen["ota_awaiting_confirmation"]
+    assert screen["ota_capable"] and screen["ota_error"] is None
+    assert "X-Firmware-Update" not in client.get(url, headers=headers).headers
+    # The next update is paired and must not reuse the first opt-in.
+    assert client.post(api + "Hall/update", json={"enabled": True}).status_code == 200
+    paired = client.get(url, headers=headers)
+    assert paired.headers["X-Firmware-Update"] == "1.4.0"
+    assert "X-Replace-Factory" not in paired.headers
+
+
+def test_f13_factory_consent_is_explicit_and_bound_to_frame_and_target(
+    app_config, tmp_path, monkeypatch, make_test_image
+):
+    selected = "1.2.9"
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: selected)
+    state = _bare_state(replace(app_config, firmware_dir=str(tmp_path / "fw")))
+    state.manager.set_known_models({"bigme_f13"})
+    make_test_image(Path(app_config.upload_dir) / "frame.png")
+    state.manager.sync()
+    state.manager.wait_for_idle()
+    client = _client(state, tmp_path)
+    update = "/hokku/api/screens/Den/update"
+    mac = "02:12:34:ab:cd:ef"
+    other_mac = "02:12:34:ab:cd:01"
+    headers = {
+        "X-Screen-Name": "Den",
+        "X-Screen-Model": "bigme_f13",
+        "X-Screen-Mac": mac,
+        "X-Firmware-Version": "1.2.8",
+        "X-Frame-State": '{"ota":1,"ota_oem":1}',
+    }
+    consent = {"enabled": True, "replace_factory": True, "mac": mac, "target": selected}
+
+    def no_signal(changes=None, status=200):
+        r = client.get("/hokku/screen/", headers={**headers, **(changes or {})})
+        assert r.status_code == status
+        assert "X-Replace-Factory" not in r.headers and "X-Firmware-Update" not in r.headers
+
+    no_signal({"X-Frame-State": '{"ota":0}', "X-Firmware-Version": "1.2.7"})
+    assert client.post(update, json=consent).status_code == 409
+    no_signal()
+    for body in ({"enabled": True}, {"replace_factory": False}, {}):
+        assert client.post(update, json=body).status_code == 409
+    for invalid in (1, "true", None):
+        assert client.post(update, json={"replace_factory": invalid}).status_code == 400
+    for omitted in ("mac", "target"):
+        partial = {k: v for k, v in consent.items() if k != omitted}
+        assert client.post(update, json=partial).status_code == 409
+    for stale in ({"mac": other_mac}, {"target": "1.3.0"}):
+        assert client.post(update, json={**consent, **stale}).status_code == 409
+    no_signal()
+
+    assert client.post(update, json=consent).status_code == 200
+    no_signal({"X-Screen-Mac": other_mac})
+    no_signal({"X-Screen-Model": "bigme_f7"}, status=409)
+    no_signal({"X-Screen-Mac": ""}, status=409)
+    with monkeypatch.context() as patch:
+        patch.setattr(state.manager, "panel_bytes_for_model_orientation", lambda *args: None)
+        no_signal(status=503)
+    assert state.scheduler.is_ota_pending("Den")
+    assert client.post(update, json={"enabled": False}).status_code == 200
+    state.scheduler = ServeScheduler(state.manager)
+    no_signal()
+
+    assert client.post(update, json=consent).status_code == 200
+    selected = "1.3.0"
+    no_signal()
+    selected = "1.2.9"
+    no_signal()
+    assert not state.scheduler.is_ota_pending("Den")
+
+    # A change of fallback in either direction invalidates the request.
+    assert client.post(update, json=consent).status_code == 200
+    no_signal({"X-Frame-State": '{"ota":1}'})
+    assert client.post(update, json=consent).status_code == 409
+    assert client.post(update, json={"enabled": True}).status_code == 200
+    state.scheduler = ServeScheduler(state.manager)
+    no_signal()
+    assert not state.scheduler.is_ota_pending("Den")
+
+
+def test_f13_foreign_polls_cannot_claim_or_create_ota_work(app_config, tmp_path, monkeypatch):
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "1.4.0")
+    state = _bare_state(replace(app_config, firmware_dir=str(tmp_path / "fw")))
+    client = _client(state, tmp_path)
+    url = "/hokku/screen/"
+    update = "/hokku/api/screens/Den/update"
+    headers = {
+        "X-Screen-Name": "Den",
+        "X-Screen-Model": "bigme_f13",
+        "X-Firmware-Version": "1.3.0",
+        "X-Frame-State": '{"ota":1}',
+    }
+    client.get(url, headers=headers)
+    assert client.post(update, json={"enabled": True}).status_code == 409
+    headers["X-Screen-Mac"] = "02:12:34:ab:cd:ef"
+    client.get(url, headers=headers)
+    assert client.post(update, json={"enabled": True}).status_code == 200
+
+    headers["X-Firmware-Version"] = "1.4.0"
+    headers["X-Frame-State"] = '{"ota":0,"ota_trial":1}'
+    for conflict in ({"X-Screen-Model": "bigme_f7"}, {"X-Screen-Mac": ""}):
+        assert client.get(url, headers={**headers, **conflict}).status_code == 409
+    headers["X-Screen-Mac"] = "02:12:34:ab:cd:01"
+    other = client.get(url, headers=headers)
+    assert other.headers["X-Screen-Name"] == "Den-2"
+    screens = client.get("/hokku/api/status").get_json()["screens"]
+    assert screens["Den"]["ota_pending"] and not screens["Den"]["ota_awaiting_confirmation"]
+    assert screens["Den"]["screen_model"] == "bigme_f13"
+    assert not screens["Den-2"]["ota_pending"]
+
+
+@pytest.mark.parametrize("model", ["bigme_f13", "bigme_f7", "huessen_epf1301", "seeedstudio_e1004"])
+def test_only_ota_esp32_can_migrate_server_url(flash_client, model):
+    url = "http://192.168.1.20:8080/hokku/screen/"
+    headers = {"X-Screen-Name": "Den", "X-Screen-Model": model}
+    endpoint = "/hokku/api/screens/Den/config"
+    for ota in (0, 1):
+        headers["X-Frame-State"] = json.dumps({"ota": ota})
+        flash_client.get("/hokku/screen/", headers=headers)
+        allowed = ota == 1 and model in ("huessen_epf1301", "seeedstudio_e1004")
+        result = flash_client.patch(endpoint, json={"server_url_override": url})
+        assert result.status_code == (200 if allowed else 409)
+        screen = flash_client.get("/hokku/api/status").get_json()["screens"]["Den"]
+        assert screen["nvs_override_capable"] is allowed
+        assert screen["server_url_override"] == (url if allowed else None)
+
+
 def test_update_toggle_requires_bundled_firmware(app_config, tmp_path, monkeypatch):
     # No firmware for ANY model (frame-1 hasn't reported a model yet) -> blocked.
     monkeypatch.setattr(huessen_epf1301, "bundled_firmware_version", lambda *a, **k: None)
     monkeypatch.setattr(seeedstudio_e1004, "bundled_firmware_version", lambda *a, **k: None)
     monkeypatch.setattr(bigme_f7, "bundled_firmware_version", lambda *a, **k: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: None)
     client = _client(_bare_state(app_config), tmp_path)
     r = client.post("/hokku/api/screens/frame-1/update", json={"enabled": True})
     assert r.status_code == 409
