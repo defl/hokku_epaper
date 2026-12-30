@@ -170,7 +170,8 @@ class ServeScheduler:
         # For a version UPGRADE we keep signalling until the device reports the
         # target version (bounded auto-retry, so a dropped download self-heals);
         # for a same-version RE-FLASH we can't confirm by version, so it stays a
-        # one-shot. F13 keeps the receipt open even for this one-shot signal.
+        # one-shot. F13 always sends once: a failed transfer may have already
+        # erased its peer. Keep the receipt open through the trial boot.
         # _ota_attempts counts signals for the retry cap. All persisted so a
         # pending request survives a server restart.
         self._ota_pending: set[str] = set()
@@ -762,7 +763,12 @@ class ServeScheduler:
             if reflash and model != "bigme_f13":
                 return self.take_ota_pending(entry.name)
             attempts = self._ota_attempts.get(sid, 0)
-            if reflash and attempts:
+            if model == "bigme_f13" and attempts:
+                self._fail_ota_locked(
+                    sid,
+                    f"OTA to {version} was already signalled; inspect the frame before retrying",
+                )
+                self._save()
                 return False
             if attempts >= max_attempts:
                 self._fail_ota_locked(

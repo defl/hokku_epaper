@@ -917,8 +917,8 @@ def create_app(
         """Toggle the 'update firmware on next refresh' flag for a screen.
 
         Body: {"enabled": bool}. Signalled to the device on its next poll (only if
-        OTA-capable). An upgrade retries until the device reports the new version;
-        a same-version re-flash is one-shot. Available regardless of version so the
+        OTA-capable). F13 updates and same-version reflashes are one-shot;
+        other upgrades retry until confirmed. Available regardless of version so the
         user can also re-flash the current firmware. An F13 with a factory
         fallback requires "replace_factory": true and the displayed "mac"
         and "target" to guard against a stale screen or selection."""

@@ -200,6 +200,40 @@ def test_f13_trial_rollback_survives_rename_restart_and_library_change(app_confi
     assert error and "rollback" in error and "1.4.0" in error and "1.3.0" in error
 
 
+@pytest.mark.parametrize("factory", [False, True])
+def test_f13_upgrade_never_signals_twice_after_restart(app_config, factory):
+    manager = SingleThreadedImageManager(app_config)
+    scheduler = ServeScheduler(manager)
+    mac = "02:12:34:ab:cd:ef"
+    state = {"ota": 1, "ota_oem": 1} if factory else {"ota": 1}
+
+    def poll():
+        sid = scheduler.record_screen_call(
+            "Den",
+            "1.1.1.1",
+            300,
+            "photo.png",
+            None,
+            state,
+            firmware_version="1.2.8",
+            screen_model="bigme_f13",
+            mac=mac,
+            ota_version="1.2.9",
+        )
+        return scheduler.ota_signal_for(sid, "bigme_f13", mac, "1.2.9", 5, replace_factory=factory)
+
+    assert not poll()
+    scheduler.set_ota_pending(
+        "Den", True, f13_target="1.2.9", replace_factory_mac=mac if factory else None
+    )
+    assert poll()
+    scheduler = ServeScheduler(manager)
+    assert not poll()
+    assert not scheduler.is_ota_pending("Den")
+    error = scheduler.screens()["Den"].ota_error
+    assert error and "inspect" in error
+
+
 def test_f13_failed_or_stale_consent_cannot_authorise_a_write(app_config, monkeypatch):
     manager = SingleThreadedImageManager(app_config)
     scheduler = ServeScheduler(manager)

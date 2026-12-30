@@ -1016,6 +1016,143 @@ def test_reverse_pending_sector_then_resume_every_mutation(stock, tmp_path, op, 
         assert unit.data[b.SLOT1_APP :] == original[b.SLOT1_APP :]
 
 
+def test_refresh_requires_stock_confirmed_source_and_separate_activation(stock, tmp_path):
+    d, folder, old = enrolled_production(stock, tmp_path)
+    new = make_image(app_tail=b"next production" * 500)
+    op = "refresh-production"
+    with pytest.raises(ValueError, match="stock slot 0"):
+        transition_to(d, folder, stock, new, op)
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    d.changes.clear()
+    before = bytes(d.data)
+    for confirmed, pending in ((0, -1), (1, 0), (-1, -1)):
+        runtime(d, confirmed, pending)
+        with pytest.raises(ValueError):
+            transition_to(d, folder, stock, new, op)
+    runtime(d, 1)
+    for addr in (b.SYSINFO_ADDR, b.MAX_IMAGE - 1, b.SLOT1_APP + transition.APP_SIZE - 1):
+        d.data[addr] ^= 1
+        with pytest.raises(ValueError):
+            transition_to(d, folder, stock, new, op)
+        d.data[addr] ^= 1
+    with pytest.raises(ValueError, match="different"):
+        transition_to(d, folder, stock, old, op)
+
+    def veto(steps):
+        assert steps == 3
+        raise TimeoutError("reserve")
+
+    with pytest.raises(TimeoutError, match="reserve"):
+        transition.replace_inactive(
+            d,
+            folder,
+            stock,
+            new,
+            sha(new),
+            operation=op,
+            recovery="catch",
+            confirm=YES,
+            reserve=veto,
+            report=QUIET,
+        )
+    assert not d.changes and not (folder / transition.REFRESH_SOURCE).exists()
+    prompts = []
+    assert transition_to(d, folder, stock, new, op, lambda s: prompts.append(s) or True)
+    assert prompts == ["recovery-proven", "replace-production-slot1"]
+    assert d.changes[0] == d.changes[-1] == b.SLOT1_APP
+    end = b.SLOT1_APP + transition.APP_SIZE
+    assert d.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+    assert d.data[end:] == before[end:]
+    assert d.data[b.SLOT1_APP : end] == b._chain(new).ljust(transition.APP_SIZE, b"\xff")
+    assert b.load_state(folder, stock)["activated"] == sha(old)
+    runtime(d, 0)
+    with pytest.raises(ValueError, match="settings changed"):
+        production(d, folder, stock, new)
+    runtime(d, 1)
+    assert production(d, folder, stock, new)
+    assert b.load_state(folder, stock)["activated"] == sha(new)
+    assert d.data[b.STORE : b.STORE_END] == before[b.STORE : b.STORE_END]
+
+
+@pytest.mark.parametrize("cut", ["header", "journal"])
+def test_refresh_resumes_only_exact_images_and_preserves_guarded_return(
+    stock, tmp_path, monkeypatch, cut
+):
+    d, folder, guarded, old, original = promoted(stock, tmp_path, migrated=True)
+    new = make_image(app_tail=b"replacement" * 500)
+    before = bytes(d.data)
+    op = "refresh-production"
+    write = d.write_sector
+    save = b._save_state
+
+    def cut_header(addr, data):
+        if addr == b.SLOT1_APP:
+            d.fail_at, d.effect = d.ops + 1, "partial"
+        return write(addr, data)
+
+    def cut_journal(path, state):
+        if not state.get("transition"):
+            raise OSError("lost before final commit")
+        save(path, state)
+
+    with monkeypatch.context() as patch:
+        if cut == "header":
+            patch.setattr(d, "write_sector", cut_header)
+        else:
+            patch.setattr(b, "_save_state", cut_journal)
+        with pytest.raises(OSError):
+            transition_to(d, folder, stock, new, op)
+    assert not d.late_writes
+    assert d.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+    assert (
+        d.data[b.SLOT1_APP + 512 : b.SLOT1_APP + transition.APP_SIZE]
+        == (b._chain(new).ljust(transition.APP_SIZE, b"\xff")[512:])
+    )
+    d.reconnect()
+    d.changes.clear()
+    with pytest.raises(ValueError, match="pinned"):
+        transition_to(d, folder, stock, old, op)
+    for path in (folder / transition.REFRESH_SOURCE, folder / b.GUARDED_STORE):
+        saved = path.read_bytes()
+        path.write_bytes(new)
+        with pytest.raises(ValueError):
+            transition_to(d, folder, stock, new, op)
+        path.write_bytes(saved)
+    for addr in (b.SLOT1_APP + b.SEC, b.STORE + 3 * b.SEC + 247 + 45):
+        d.data[addr] ^= 1
+        with pytest.raises(ValueError):
+            transition_to(d, folder, stock, new, op)
+        d.data[addr] ^= 1
+    assert not d.changes
+    assert transition_to(d, folder, stock, new, op)
+    assert d.data[b.STORE : b.STORE_END] == before[b.STORE : b.STORE_END]
+    if cut == "journal":
+        assert not d.changes
+        assert production(d, folder, stock, new)
+        assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    assert demote(d, folder, stock, guarded)
+    assert d.data[b.SLOT1_APP :] == original[b.SLOT1_APP :]
+
+
+def install_ota_slot(d, slot, image):
+    addr = slots.SLOT_APP[slot]
+    d.data[addr : addr + transition.APP_SIZE] = b._chain(image).ljust(transition.APP_SIZE, b"\xff")
+
+
+def adopt(d, folder, stock, image, confirm=YES, **kwargs):
+    return transition.adopt_ota(
+        d,
+        folder,
+        stock,
+        image,
+        sha(image),
+        recovery="catch",
+        confirm=confirm,
+        report=QUIET,
+        **kwargs,
+    )
+
+
 @pytest.mark.parametrize("active", [0, 1])
 def test_adopt_quarantined_ota_only_from_confirmed_slot_then_repair(stock, tmp_path, active):
     d, folder, enrolled = enrolled_production(stock, tmp_path)
