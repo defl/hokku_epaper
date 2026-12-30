@@ -13,9 +13,6 @@ import struct
 from pathlib import Path
 
 FIRMWARE = Path(__file__).resolve().parents[1] / "firmware"
-# Set to the exact F13 firmware version only after explicit hardware acceptance
-# in a separate reviewed change. A version bump closes distribution again.
-F13_ACCEPTED_VERSION: str | None = None
 ESP_PROJECTS = {
     "huessen_epf1301": b"hokku_epaper",
     "seeedstudio_e1004": b"hokku_seeedstudio_e1004",
@@ -34,10 +31,6 @@ def version_for(model: str) -> str:
     if not re.fullmatch(VERSION, version):
         raise ValueError(f"Invalid production version for {model}: {version!r}")
     return version
-
-
-def releasable(model: str, version: str) -> bool:
-    return model != "bigme_f13" or version == F13_ACCEPTED_VERSION
 
 
 def filename(model: str, version: str) -> str:
@@ -104,8 +97,6 @@ def stage(directory: Path) -> None:
         raise ValueError(f"Refusing to mix firmware with stale files in {directory}")
     for model in MODELS:
         version = version_for(model)
-        if not releasable(model, version):
-            continue
         source = FIRMWARE / "release" / filename(model, version)
         if model != "huessen_epf1301" and not source.exists():
             continue
@@ -114,21 +105,20 @@ def stage(directory: Path) -> None:
 
 def verify(directory: Path, *, historical: bool = False) -> None:
     """Reject missing, additional or swapped assets, including in a finished .deb."""
-    expected = {model for model in MODELS if releasable(model, version_for(model))}
+    expected = set(MODELS)
     for path in directory.iterdir():
         match = re.fullmatch(rf"hokku-([a-z0-9_]+)-({VERSION})\.(?:bin|img)", path.name)
         if not match or match[1] not in expected:
             raise ValueError(f"Unexpected release file: {path}")
         model, version = match.groups()
-        # Manual appliance builds may pin an older CI run. Never extend that
-        # exception to the hardware-gated model.
-        if not historical or model == "bigme_f13":
+        if not historical:
             version = version_for(model)
         if path.name != filename(model, version):
             raise ValueError(f"Wrong firmware filename or version: {path}")
         check_identity(path, model, version, historical=historical)
         expected.remove(model)
     if historical:
+        # Explicitly pinned packages from before the F13 port have three models.
         expected.discard("bigme_f13")
     if expected:
         raise ValueError(f"Missing release firmware: {', '.join(sorted(expected))}")
@@ -143,14 +133,13 @@ def main() -> None:
     install.add_argument("directory", type=Path)
     check = commands.add_parser("verify", help="check a release or extracted package firmware dir")
     check.add_argument("directory", type=Path)
-    check.add_argument("--historical", action="store_true", help="allow older non-F13 versions")
+    check.add_argument("--historical", action="store_true", help="verify a pinned older CI run")
     args = parser.parse_args()
     if args.command == "artifact":
         version = version_for(args.model)
         image = FIRMWARE / "release" / filename(args.model, version)
         check_identity(image, args.model, version)
-        if releasable(args.model, version):
-            print(f"path={image.relative_to(FIRMWARE.parent).as_posix()}")
+        print(f"path={image.relative_to(FIRMWARE.parent).as_posix()}")
     elif args.command == "stage":
         stage(args.directory)
     else:

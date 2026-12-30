@@ -1,8 +1,7 @@
 hokku-server (4.0.1~dev.101-1) unstable; urgency=medium
 
-  * Add experimental Bigme F13 rendering, USB setup and A/B updates.
-    Require consent before replacing factory firmware. Keep F13 images
-    out of the package pending hardware acceptance.
+  * Bundle experimental Bigme F13 production firmware with rendering,
+    local USB setup and A/B updates. Require consent to replace stock.
   * Distinguish F7 and F13 before flashing or serving firmware.
   * Use the shared panel interface on Bigme F7 1.2.20.
 

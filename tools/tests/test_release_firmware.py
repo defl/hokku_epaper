@@ -1,4 +1,4 @@
-"""Production artifacts, package selection and hardware acceptance boundaries."""
+"""Production firmware selection for CI, the Debian package and appliance."""
 
 import struct
 import sys
@@ -35,7 +35,6 @@ def images(tmp_path, monkeypatch):
     tmp_path = tmp_path / "firmware"
     tmp_path.mkdir()
     monkeypatch.setattr(release, "FIRMWARE", tmp_path)
-    monkeypatch.setattr(release, "F13_ACCEPTED_VERSION", None)
     output = tmp_path / "release"
     output.mkdir()
     for model in ("bigme_f7", "bigme_f13"):
@@ -52,9 +51,7 @@ def images(tmp_path, monkeypatch):
     return output
 
 
-@pytest.mark.parametrize("accepted", [None, "1.2.5", "1.2.6"])
-def test_ci_and_package_select_only_accepted_production(images, monkeypatch, capsys, accepted):
-    monkeypatch.setattr(release, "F13_ACCEPTED_VERSION", accepted)
+def test_ci_and_package_select_current_production_images(images, monkeypatch, capsys):
     for suffix in ("-guarded", "-trial", "-trial-network"):
         (images / f"hokku-bigme_f13-1.2.6{suffix}.img").write_bytes(_bigme(trial=1))
     (images / "hokku-bigme_f13-1.2.9.img").write_bytes(_bigme(version="1.2.9"))
@@ -62,8 +59,7 @@ def test_ci_and_package_select_only_accepted_production(images, monkeypatch, cap
     (images / "trial" / "hokku-bigme_f13-1.2.6.img").write_bytes(_bigme(trial=1))
     monkeypatch.setattr(sys, "argv", ["release_firmware.py", "artifact", "bigme_f13"])
     release.main()
-    expected_path = "path=firmware/release/hokku-bigme_f13-1.2.6.img\n"
-    assert capsys.readouterr().out == (expected_path if accepted == "1.2.6" else "")
+    assert capsys.readouterr().out == "path=firmware/release/hokku-bigme_f13-1.2.6.img\n"
 
     package = images.parent / "bundle"
     release.stage(package)
@@ -71,9 +67,8 @@ def test_ci_and_package_select_only_accepted_production(images, monkeypatch, cap
         "hokku-huessen_epf1301-1.2.6.bin",
         "hokku-seeedstudio_e1004-1.2.6.bin",
         "hokku-bigme_f7-1.2.6.img",
+        "hokku-bigme_f13-1.2.6.img",
     }
-    if accepted == "1.2.6":
-        expected.add("hokku-bigme_f13-1.2.6.img")
     assert {path.name for path in package.iterdir()} == expected
     release.verify(package)
     (package / "hokku-bigme_f13-1.2.6-guarded.img").write_bytes(_bigme(trial=1, guarded=True))
@@ -94,8 +89,7 @@ def test_ci_and_package_select_only_accepted_production(images, monkeypatch, cap
     ],
     ids=["trial", "guarded", "mixed", "f7", "version", "extra-mode", "extra-target"],
 )
-def test_renamed_image_rejected_even_after_acceptance(images, monkeypatch, wrong):
-    monkeypatch.setattr(release, "F13_ACCEPTED_VERSION", "1.2.6")
+def test_renamed_image_rejected(images, wrong):
     (images / "hokku-bigme_f13-1.2.6.img").write_bytes(wrong)
     with pytest.raises(ValueError, match="Wrong XR872"):
         release.stage(images.parent / "bundle")
@@ -112,8 +106,7 @@ def test_no_distribution_under_other_model_names(images):
         release.stage(images.parent / "second")
 
 
-def test_huessen_only_local_build_is_not_a_complete_release(images, monkeypatch):
-    monkeypatch.setattr(release, "F13_ACCEPTED_VERSION", "1.2.6")
+def test_huessen_only_local_build_is_not_a_complete_release(images):
     for model in ("bigme_f7", "bigme_f13", "seeedstudio_e1004"):
         (images / release.filename(model, "1.2.6")).unlink()
     package = images.parent / "bundle"
@@ -123,8 +116,22 @@ def test_huessen_only_local_build_is_not_a_complete_release(images, monkeypatch)
         release.verify(package)
 
 
-def test_appliance_cannot_republish_unaccepted_firmware(images):
-    with pytest.raises(ValueError, match="Unexpected"):
+def test_current_release_requires_f13_but_pinned_pre_port_package_does_not(images):
+    (images / "hokku-bigme_f13-1.2.6.img").unlink()
+    with pytest.raises(ValueError, match="Missing release firmware: bigme_f13"):
+        release.verify(images)
+    release.verify(images, historical=True)
+
+
+def test_pinned_f13_version_still_requires_production_identity(images):
+    (images / "hokku-bigme_f13-1.2.6.img").unlink()
+    old = images / "hokku-bigme_f13-1.2.5.img"
+    old.write_bytes(_bigme(version="1.2.5"))
+    release.verify(images, historical=True)
+    with pytest.raises(ValueError, match="Wrong firmware filename or version"):
+        release.verify(images)
+    old.write_bytes(_bigme(version="1.2.5", trial=1))
+    with pytest.raises(ValueError, match="Wrong XR872"):
         release.verify(images, historical=True)
 
 

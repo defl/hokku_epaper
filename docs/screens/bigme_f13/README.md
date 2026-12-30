@@ -3,12 +3,16 @@
 **Do not flash a stock frame without a proven way into boot ROM that works
 with both applications broken.** This has not been demonstrated on the test
 unit. A backup does not help if neither the loader nor the application lets
-you write it back. CI builds the port but does not distribute an F13 image.
+you write it back.
 
 This is the 13.3-inch, 1200×1600 XR872 frame in [#78](https://github.com/defl/hokku_epaper/issues/78).
-It shares the F7's CH340 USB ID, not its flash layout or display. The browser
-can guide setup and download a candidate; only the F13 tools on the computer
-connected to the frame perform USB writes. Never use the F7 or Huessen flasher.
+It shares the F7's CH340 USB ID, not its flash layout or display. Never use
+the F7 or Huessen flasher.
+
+The server package and appliance include `hokku-bigme_f13-<version>.img`.
+The same production image is a release asset. In **Flash a screen**, choose
+**Bigme F13 · local USB setup** to download it. Only the local F13 tools on
+the computer connected to the frame perform USB writes.
 
 [Hardware and flash map](hardware_facts.md) · [OTA results](hardware_facts.md#wireless-updates-in-both-directions) · [Open questions](hardware_guesses.md)
 

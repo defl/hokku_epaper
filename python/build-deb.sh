@@ -10,7 +10,7 @@ REPO_ROOT="$(cd .. && pwd)"
 # Docker builds in a private copy and exports only this build into the bind mount.
 BUILDS_DIR="${HOKKU_DEB_OUTPUT:-$REPO_ROOT/build}"
 
-# debian/rules installs the accepted firmware directly from firmware/release.
+# debian/rules installs production firmware directly from firmware/release.
 # Stage the default image inside python/ for debian/install.
 LOGO_SRC="$REPO_ROOT/images/logo/logo_alt_white.png"
 if [ ! -f "$LOGO_SRC" ]; then

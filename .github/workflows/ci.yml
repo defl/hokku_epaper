@@ -453,8 +453,6 @@ jobs:
     needs: [test-firmware-bigme_f13, lint-firmware-bigme_f13,
             test-firmware-common, lint-firmware-common]
     runs-on: ubuntu-latest
-    outputs:
-      release-image: ${{ steps.firmware.outputs.path }}
 
     steps:
       - uses: actions/checkout@v5
@@ -502,14 +500,11 @@ jobs:
           validate_image(image.read_bytes())
           PY
 
-      # Validate even before hardware acceptance. The selector emits no upload
-      # path until the precise version is accepted in tools/release_firmware.py.
-      - name: Check production firmware and hardware acceptance
+      - name: Check production firmware
         id: firmware
         run: python3 tools/release_firmware.py artifact bigme_f13 >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
-        if: steps.firmware.outputs.path != ''
         with:
           name: hokku-bigme_f13-firmware
           path: ${{ steps.firmware.outputs.path }}
@@ -528,32 +523,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential debhelper dh-python python3-setuptools pybuild-plugin-pyproject
 
-      # Use the same release directory as local builds. debian/rules selects
-      # only accepted, current production images and checks their identities.
-      - name: Download ESP32 firmware artifact
+      - name: Download production firmware
         uses: actions/download-artifact@v7
         with:
-          name: hokku-huessen_epf1301-firmware
+          pattern: hokku-*-firmware
+          merge-multiple: true
           path: firmware/release
 
-      - name: Download Seeed E1004 firmware artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: hokku-seeedstudio_e1004-firmware
-          path: firmware/release
-
-      - name: Download Bigme F7 firmware artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: hokku-bigme_f7-firmware
-          path: firmware/release
-
-      - name: Download accepted Bigme F13 production firmware
-        if: needs.build-firmware-bigme_f13.outputs.release-image != ''
-        uses: actions/download-artifact@v7
-        with:
-          name: hokku-bigme_f13-firmware
-          path: firmware/release
+      - name: Verify the complete firmware set before packaging
+        run: python3 tools/release_firmware.py verify firmware/release
 
       # debian/install references the default image inside python/.
       - name: Stage default placeholder image
@@ -634,7 +612,7 @@ jobs:
           python3 tools/release_firmware.py verify "$package/usr/share/hokku-server/firmware"
 
           [ "$fail" -eq 0 ] || exit 1
-          echo "OK: no pip-only deps in Depends; hokku module, runtime data files and accepted firmware present."
+          echo "OK: no pip-only deps in Depends; hokku module, runtime data files and production firmware present."
 
       - name: Collect artifacts
         run: |

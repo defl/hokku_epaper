@@ -14,7 +14,7 @@ Write the [appliance image](docs/appliance.md) to a Raspberry Pi, join the WiFi 
 
 All three use **E Ink Spectra 6**, so one photo library feeds every frame — and you can mix sizes and orientations against it. See **[Hardware](docs/hardware.md)** for where to buy and what to check.
 
-**Experimental:** [Bigme F13](docs/screens/bigme_f13/README.md) (13.3", XR872). Not an F7 or a Huessen. Read the recovery limits before connecting a stock frame.
+**Experimental:** [Bigme F13](docs/screens/bigme_f13/README.md) (13.3", XR872). Production firmware is included in releases and the appliance. Initial USB setup is local; read the recovery limits before flashing.
 
 ## Core features
 

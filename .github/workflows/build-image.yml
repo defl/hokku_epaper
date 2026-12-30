@@ -112,12 +112,14 @@ jobs:
       # Check the downloaded package before it can be redistributed in an
       # appliance, including when dispatch pins a different CI run.
       - name: Check bundled production firmware
+        env:
+          PINNED_SERVER_RUN: ${{ inputs.server_run_id }}
         run: |
           set -euo pipefail
           package=$(mktemp -d)
           dpkg-deb -x build/hokku-server_*.deb "$package"
           args=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--historical); fi
+          if [[ -n "$PINNED_SERVER_RUN" ]]; then args+=(--historical); fi
           python3 tools/release_firmware.py verify "$package/usr/share/hokku-server/firmware" "${args[@]}"
 
       # ── attach the pip wheel to the release ────────────────────────────────
