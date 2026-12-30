@@ -5,12 +5,13 @@ app-independent recovery route on the test unit. A valid image that hangs
 before early recovery can leave the frame unable to start either application.
 A second slot and a good backup are not sufficient to get back in.
 
-One unit returned to stock after four temporary builds, then ran the guarded
-installation. It displayed correct six-ink portrait cards over USB and Wi-Fi,
-passed two timer checks and contacted the server on battery. These were
-supervised operations with explicit acceptance of the pre-guard risk, **not** a successful
-independent recovery or a field test of the public installer. See the
-[measurements](hardware_facts.md#supervised-trials).
+One unit ran the guarded profile and then the production profile with stock
+preserved. On 1.2.7 it returned to factory firmware twice: once automatically
+when no photo was available and once through early USB rescue. A later boot
+displayed a portrait photo and confirmed slot 1. OTA stayed blocked. These
+were supervised operations with explicit acceptance of the early-boot risk,
+**not** independent recovery or a field test of the public installer. See the
+[measurements](hardware_facts.md#production-profile-with-factory-fallback).
 
 This port tracks [#78](https://github.com/defl/hokku_epaper/issues/78).
 It targets the 13.3-inch XR872 frame, not the F7, F7 Pro or a Huessen.

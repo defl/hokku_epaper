@@ -52,8 +52,8 @@ Simulated GPIO tests establish the driver sequence, not safe voltages.
    canvas clockwise. A stock application using the opposite rotation is not
    evidence that portrait needs flipping. No F13 colour correction LUT or
    measured dynamic-range anchors are installed.
-3. The guarded profile completed two timer checks and an unplugged request.
-   Check distinct consecutive images on battery, KEEP vs DISPLAY, outage
-   recovery, long-term drift and actual sleep current. Before any OTA,
-   restore and boot stock, recheck protected bytes and reinstall from the
-   documented checkout. A first OTA from slot 1 would overwrite stock slot 0.
+3. The production profile requested a different image on a battery timer
+   wake. Verify consecutive changes on the glass, KEEP vs DISPLAY after
+   confirmation, outage recovery, long-term drift and actual sleep current.
+   OTA is blocked while factory slot 0 is present. Enrolling a second
+   Hokku slot would replace stock and requires independent recovery first.

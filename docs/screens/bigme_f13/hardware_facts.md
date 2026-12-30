@@ -133,7 +133,46 @@ asked for 180 s; the firmware has a 300 s floor. After USB disconnection
 the server saw the next 1.2.5 request 348 s after the previous one and
 served the same card with the normal schedule. This verifies an unplugged
 wake and request, **not** a second visually observed refresh. The unchanged
-picture alone cannot prove that. The guarded build was left installed.
+picture alone cannot prove that.
 
-No case opening, app-independent recovery, OTA, sleep-current measurement
-or installation of the ordinary A/B build was part of these tests.
+### Production profile with factory fallback
+
+One supervised installation from guarded 1.2.5 to 1.2.7 (`3f6b7a9`,
+SHA-256 `94e22e5e9ca2d540f51a588ed29d8cf85b028f24776d38a0ef286905607724b3`).
+The operator accepted the risk of needing physical recovery. The private
+bench procedure **did not prove independent recovery** and was not an
+end-to-end run of the public installer. The case stayed closed.
+
+- On Linux the CH340 needed a second sync byte after changing to 921600
+  baud. Two fresh stock sessions each made two matching 8 MiB reads
+  (207.1 and 203.6 s per pair). The four reads agreed. A blank sector
+  beyond both images in slot 1 passed write, readback, erase and blank
+  verification. Replacing the inactive image changed 114 sectors in
+  167.9 s including preflight. Boot selection stayed on stock. A separate
+  session verified the loader and both full slots before selecting slot 1.
+- **No photo:** the listener missed the hatch banner on USB reconnection.
+  The console reported slot 1 pending, factory slot 0 VERIFIED, rollback
+  armed and OTA blocked. The saved URL and DHCP survived migration. With
+  a filter matching no image, three requests reached the server without
+  a display confirmation. Stock 2.2.8 then answered without intervention.
+- **Early rescue:** on the next activation, sending the request on bridge
+  reappearance rather than waiting for a banner produced the hatch ACK,
+  ROM sync and the expected JEDEC ID. Restoring only the factory selector
+  and cold booting brought up 2.2.8 again. This path requires working
+  code in slot 1. It is not a mask-ROM entry method from a broken image.
+- **Display:** with the filter removed, the pending boot again reported
+  a verified stock fallback. After displaying a portrait photo it reported
+  `last_frame=shown`, no panel fault, VERIFIED slot 1, `confirmed_record=1`
+  and `ota_pending_record=-1`. Both halves looked correct. The server
+  received a station MAC, logs and battery millivolts and offered rename.
+  The next battery boot reported the same MAC without a trial flag, and
+  changed from `usb_awake` to `battery_idle`.
+- **Battery timer:** the server supplied a 180 s interval on a manual
+  battery boot, then fast refresh was disabled. The next request arrived
+  184 s later with `wake=timer`, `last_sleep=timer_wake`, no USB, the same
+  station identity and no trial flag. The server served a different photo
+  and returned the normal schedule. This measures one request interval,
+  not oscillator drift, sleep current or the quality of the second image.
+
+The factory application and loader were preserved. No slot pairing, OTA,
+physical demotion to 1.2.5 or sleep-current measurement was attempted.
