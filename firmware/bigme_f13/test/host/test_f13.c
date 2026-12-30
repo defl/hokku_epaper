@@ -83,11 +83,14 @@ static UINT32 HTTPClientSendRequest(HTTP_SESSION_HANDLE h, CHAR *url, VOID *body
 }
 static UINT32 HTTPClientRecvResponse(HTTP_SESSION_HANDLE h, UINT32 timeout)
 { (void)h; (void)timeout; return HTTP_CLIENT_SUCCESS; }
+static int factory_slot;
 static const void *download;
 static uint32_t download_len;
 static int ota_push_start(void)
 {
     _mock_ota_get_image_called++;
+    if (_mock_image_running_seq == 1 && _mock_ota_get_image_result == OTA_STATUS_OK)
+        factory_slot = 0;
     return _mock_ota_get_image_result;
 }
 static int ota_push_data(uint8_t *data, uint32_t n)
@@ -99,7 +102,7 @@ static int ota_push_data(uint8_t *data, uint32_t n)
 }
 /* The complete AWIH chain and FDCM reader have their own flash fixtures
  * in test_fallback. Here exercise the application's handling of verdicts. */
-static int factory_slot, peer_clone, early_read_failed;
+static int peer_clone, early_read_failed;
 f13_slot_kind_t f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int factory)
 {
     (void)iop;
@@ -296,7 +299,8 @@ void led_set_off(void) { }
 void led_set_red(void) { }
 int led_usb_present(void) { return _usb_present; }
 
-uint32_t hokku_battery_mv(void) { return 3900; }
+static uint32_t battery_mv;
+uint32_t hokku_battery_mv(void) { return battery_mv; }
 
 void heap_get_space(uint8_t **start, uint8_t **end, uint8_t **current)
 {
@@ -454,6 +458,7 @@ static void reset_all(void)
     _epd_sleep_calls = 0;
     _epd_text_calls = 0;
     _usb_present = 1;
+    battery_mv = 3900;
 
     hokku_config_load();
     hokku_state_load();
@@ -683,7 +688,7 @@ static void test_usb_flash_is_pending_until_server(void)
           _mock_image_set_cfg_last.seq == 1 && _mock_wdg_stop_called == 1,
           "usb: an unrecorded image stays pending, other slot selected, watchdog stopped");
 
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(_mock_ota_init_called == 0, "usb: no OTA while pending (the other slot is the fallback)");
     char trial_state[384];
     build_frame_state(trial_state, sizeof(trial_state));
@@ -778,8 +783,8 @@ static void test_factory_confirmation(void)
 
     stock_pending();
     CHECK(run_fetch() == RETURNED && _epd_refresh_calls == 1 && !g_ota_pending &&
-          g_state.confirmed_slot == 2 && _mock_image_cfg.seq == 1 && !hokku_ab_ready(),
-          "stock fallback: DISPLAY confirms slot 1 but does not permit OTA");
+          g_state.confirmed_slot == 2 && _mock_image_cfg.seq == 1 && hokku_ab_ready(),
+          "stock fallback: DISPLAY confirms slot 1 and allows first OTA with consent");
     mock_server_reply(503, "X-Sleep-Seconds: 600", 0);
     CHECK(hokku_first_fetch() == HOKKU_FETCH_KEEP && _epd_refresh_calls == 1,
           "confirmed stock-preserving service still honors scheduled KEEP");
@@ -902,8 +907,79 @@ static int ota_with(image_seq_t running, const void *img, uint32_t len)
     confirmed_pair(running);
     download = img;
     download_len = len;
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     return _mock_ota_verify_image_called;
+}
+
+static void factory_offer(const char *consent)
+{
+    stock_pending();
+    CHECK(run_fetch() == RETURNED && hokku_ab_ready(), "confirmed with stock fallback");
+    download = production;
+    download_len = sizeof(production);
+    mock_server_reply(200, "X-Firmware-Update: 1.2.9", 0xfe800 + 64 + 792);
+    _mock_httpc_awih = 1;
+    if (consent)
+        _mock_httpc_headers[_mock_httpc_header_count++] = consent;
+    _mock_httpc_headers[_mock_httpc_header_count++] = "X-Firmware-Version: 1.2.9";
+}
+
+static void test_usb_poll(void)
+{
+    stock_pending();
+    CHECK(!hokku_poll_now() && !_mock_sem_count, "poll cannot shorten first-boot grace");
+    CHECK(run_fetch() == RETURNED && hokku_poll_now() && _mock_sem_count,
+          "poll wakes the normal refresh loop");
+    hokku_refresh_wait(3600000);
+    CHECK(!_mock_sem_count && !lock_held, "poll consumed without retaining the flash lock");
+    _usb_present = 0;
+    CHECK(!hokku_poll_now() && !_mock_sem_count, "poll is USB only");
+    _usb_present = 1;
+    lock_held = 1;
+    CHECK(!hokku_poll_now() && !_mock_sem_count && lock_held, "no queued poll during update");
+    lock_held = 0;
+}
+
+static void test_first_ota(void)
+{
+    char fs[384];
+    factory_offer(NULL);
+    build_frame_state(fs, sizeof(fs));
+    CHECK(strstr(fs, "\"ota\":1,\"ota_oem\":1"), "warn the operator before first OTA");
+    hokku_ota_manual();
+    run_fetch();
+    CHECK(!_mock_ota_get_image_called && _mock_image_cfg.seq == 1 && factory_slot,
+          "neither console OTA nor a legacy update header can erase stock");
+    factory_offer("X-Replace-Factory: 10");
+    run_fetch();
+    CHECK(!_mock_ota_get_image_called, "no prefix consent");
+    factory_offer("X-Replace-Factory: 1");
+    _mock_httpc_headers[2] = "X-Firmware-Version: 1.2.10";
+    run_fetch();
+    CHECK(!_mock_ota_get_image_called && !g_state.ota_pending, "changed target keeps stock");
+    factory_offer("X-Replace-Factory: 1");
+    early_read_failed = 1;
+    run_fetch();
+    CHECK(!_mock_ota_get_image_called, "cannot erase without durable confirmation");
+    factory_offer("X-Replace-Factory: 1");
+    battery_mv = 3500;
+    run_fetch();
+    CHECK(!_mock_ota_get_image_called, "low battery keeps stock");
+    factory_offer("X-Replace-Factory: 1");
+    _mock_fdcm_readback_fail = 1;
+    run_fetch();
+    CHECK(!_mock_ota_get_image_called, "unverified pending record keeps stock");
+    factory_offer("X-Replace-Factory: 1");
+    run_fetch();
+    CHECK(_mock_ota_get_image_called == 1 && _mock_ota_verify_image_called &&
+          _mock_ota_reboot_called && _mock_image_cfg.seq == 0 &&
+          g_state.ota_pending == 1 && g_state.confirmed_slot == 2,
+          "first wireless update selects slot 0 with slot 1 still confirmed");
+    carry_state_to_next_boot();
+    boot(0);
+    mock_server_reply(500, NULL, 0);
+    CHECK(run_fetch() == REBOOTED && _mock_image_cfg.seq == 1,
+          "failed first OTA returns to the previous Hokku slot");
 }
 
 static void test_ota_preconditions(void)
@@ -911,11 +987,11 @@ static void test_ota_preconditions(void)
     char fs[384];
     confirmed_pair(0);
     _mock_httpc_status = 302;
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(!_mock_ota_get_image_called && !hokku_state_get()->ota_pending, "redirect never erases");
     confirmed_pair(1);
     _mock_httpc_end = 8;
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(_mock_ota_get_image_called && !_mock_ota_verify_image_called && !hokku_ab_ready(),
           "short read quarantines the inactive slot before selection");
     peer_clone = g_degraded = 0;
@@ -935,19 +1011,19 @@ static void test_ota_preconditions(void)
     CHECK(strstr(fs, "\"ota\":1") && strstr(fs, "\"bat_mv\":3900"), "paired telemetry");
     mock_image_write(&g_iop, 0, "OEM", 4);
     build_frame_state(fs, sizeof(fs));
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(strstr(fs, "\"ota\":0") && !_mock_ota_init_called, "never erase an OEM slot");
     confirmed_pair(1);
     _mock_image_cfg.seq = 0;
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(!_mock_ota_init_called, "a changed selector blocks OTA before erase");
     confirmed_pair(0);
     g_iop.running_seq = 1;
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(!_mock_ota_init_called, "SDK and executing slot must agree");
     confirmed_pair(0);
     _mock_fdcm_write_fail = 1;
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(!_mock_ota_get_image_called && !_mock_ota_verify_image_called &&
           !_mock_ota_reboot_called && !_mock_image_cfg.seq,
           "failed pending record never selects the new image");
@@ -981,7 +1057,7 @@ static void test_ota_slot_ceiling(void)
     reset_all();
     g_iop.img_max_size = 0x600;                    /* slot 1 end 0x301000 */
     mock_image_write(&g_iop, 1, f13, sizeof(f13));
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(_mock_ota_init_called == 0,
           "ota: a slot past 0x300000 is refused before any erase (sysinfo at 0x503000 is no excuse)");
     CHECK(PRJCONF_SYSINFO_ADDR > HOKKU_SLOT_CEILING,
@@ -989,7 +1065,7 @@ static void test_ota_slot_ceiling(void)
 
     reset_all();
     g_iop.addr[1] = 0x7000;                        /* inside the bootloader */
-    hokku_do_ota("2.0");
+    hokku_do_ota("2.0", false);
     CHECK(_mock_ota_init_called == 0, "ota: a slot inside the bootloader is refused");
 }
 
@@ -1335,6 +1411,8 @@ int main(void)
     test_failure_exits();
     test_pending_console();
     test_ota_selection();
+    test_first_ota();
+    test_usb_poll();
     test_ota_preconditions();
     test_dashboard();
     test_ota_slot_ceiling();

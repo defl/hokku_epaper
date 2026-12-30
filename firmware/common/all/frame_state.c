@@ -93,7 +93,8 @@ void frame_state_build(char *buf, size_t buflen, const frame_state_t *fs)
         fs->spurious, fs->cfg_ver, clk_buf,
         next_ep_buf, sleep_err_buf, calfield,
         fs->wifi_cached ? "true" : "false", !fs->ota_blocked,
-        fs->ota_trial ? ",\"ota_trial\":1" : "");
+        fs->ota_trial ? ",\"ota_trial\":1" :
+        fs->ota_oem && !fs->ota_blocked ? ",\"ota_oem\":1" : "");
 }
 
 void frame_state_set_schedule(frame_state_t *fs, const hokku_sched_t *s)

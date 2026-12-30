@@ -132,6 +132,9 @@ static void test_ota_capability(void)
     frame_state_t fs = base_fs();
     frame_state_build(buf, sizeof(buf), &fs);
     CHECK(strstr(buf, "\"ota\":1}") != NULL, "frame_state: ordinary A/B screen");
+    fs.ota_oem = true;
+    frame_state_build(buf, sizeof(buf), &fs);
+    CHECK(strstr(buf, "\"ota\":1,\"ota_oem\":1}") != NULL, "first OTA requires consent");
     fs.ota_blocked = true;
     frame_state_build(buf, sizeof(buf), &fs);
     CHECK(strstr(buf, "\"ota\":0}") != NULL, "frame_state: fallback protected from server OTA");

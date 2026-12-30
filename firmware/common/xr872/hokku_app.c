@@ -312,6 +312,7 @@ static void build_frame_state(char *buf, size_t sz)
 #if HOKKU_BIGME_F13
         .ota_blocked     = !hokku_ab_ready(),
         .ota_trial       = g_ota_pending != 0,
+        .ota_oem         = g_factory_fallback != 0,
 #endif
     };
     frame_state_set_schedule(&fs, &st->sched);
@@ -472,19 +473,21 @@ static AFTER_BOOT void f13_fail_boot(void)
     hokku_rescue_enter_brom();
 }
 
-/* A verified selector alone says nothing about ownership of the other
- * slot. Only a locally enrolled pair of F13 applications may use OTA. */
+/* Advertise first OTA separately from paired OTA. The fallback was checked
+ * before XIP; check it again at the point of use, not on every status poll. */
 static AFTER_BOOT int hokku_ab_ready(void)
 {
     const image_ota_param_t *iop = image_get_ota_param();
     hokku_marker_verdict_t verdict;
-    if (g_factory_fallback || g_degraded || g_ota_pending || g_rollback_armed ||
+    if (g_degraded || g_ota_pending || g_rollback_armed || hokku_state_get()->ota_pending ||
         g_boot_seq >= IMAGE_SEQ_NUM ||
         !f13_url_valid(hokku_config_get()->server_url) ||
         !hokku_layout_known(iop) || iop->running_seq != g_boot_seq ||
         image_get_running_seq() != g_boot_seq || !hokku_confirmed_here(hokku_state_get()) ||
         !f13_selected(g_boot_seq))
         return 0;
+    if (g_factory_fallback)
+        return g_boot_seq == 1;
     image_seq_t other = (image_seq_t)(1 - g_boot_seq);
     return hokku_image_check_target(iop, other, SCREEN_MODEL, true, &verdict) == 0 &&
            verdict == HOKKU_MARKER_OK;
@@ -527,7 +530,7 @@ static AFTER_BOOT int binary_response(HTTPParameters *p)
  * links in ROM. Use only the SDK's bounded writer. f13_valid_slot checks
  * the chain before the ROM checksum walk; only ota_verify_image commits. */
 static AFTER_BOOT int f13_download(const char *url, const image_ota_param_t *iop,
-                                   image_seq_t upd)
+                                   image_seq_t upd, const char *factory_target)
 {
     HTTPParameters p = {0};
     HTTP_CLIENT info;
@@ -546,6 +549,12 @@ static AFTER_BOOT int f13_download(const char *url, const image_ota_param_t *iop
         info.TotalResponseBodyLength <= iop->bl_size + IMAGE_HEADER_SIZE ||
         info.TotalResponseBodyLength > iop->bl_size + IMAGE_AREA_SIZE(iop->img_max_size))
         goto out;
+    if (factory_target) {
+        char offered[64];
+        if (!read_resp_header_str(p.pHTTP, HOKKU_HDR_FW_VERSION, offered, sizeof(offered)) ||
+            strcmp(offered, factory_target) || !f13_selected(1))
+            goto out;
+    }
     for (;;) {
         UINT32 n = 0;
         int ret = HTTPC_read(&p, g_frame_buf, sizeof(g_frame_buf), &n);
@@ -591,7 +600,7 @@ out:
  * step; (4) it refuses while this image is itself unconfirmed: the other slot is
  * its rollback.
  */
-static AFTER_BOOT void hokku_do_ota(const char *server_ver)
+static AFTER_BOOT void hokku_do_ota(const char *server_ver, bool replace_factory)
 {
     char url[192];
 #if !HOKKU_BIGME_F13
@@ -609,11 +618,24 @@ static AFTER_BOOT void hokku_do_ota(const char *server_ver)
     }
 
 #if HOKKU_BIGME_F13
-    if (!hokku_ab_ready() || !f13_valid_slot(iop, g_boot_seq, 0) ||
-        !f13_valid_slot(iop, upd, 0)) {
-        hlog("hokku: OTA refused: need two verified F13 production slots and a confirmed boot\n");
+    if (!hokku_ab_ready() || replace_factory != !!g_factory_fallback ||
+        f13_valid_slot(iop, g_boot_seq, 0) != F13_SLOT_PRODUCTION ||
+        f13_valid_slot(iop, upd, replace_factory) !=
+            (replace_factory ? F13_SLOT_FACTORY : F13_SLOT_PRODUCTION)) {
+        hlog("hokku: OTA refused: check confirmation, peer and factory replacement consent\n");
         return;
     }
+    if (replace_factory) {
+        hokku_state_t rec;
+        uint32_t mv = hokku_battery_mv();
+        if (upd != 0 || !*server_ver || mv < 3800 || mv > HOKKU_BATT_MV_MAX ||
+            !f13_read_confirmation(&rec) || !hokku_confirmed_here(&rec) || rec.ota_pending) {
+            hlog("hokku: first OTA refused: check charge and durable slot 1 confirmation\n");
+            return;
+        }
+    }
+#else
+    (void)replace_factory;
 #endif
     /* Safety guard: the SDK OTA erases [addr[upd], addr[upd]+img_max_size) BEFORE
      * a single byte is downloaded. The update target ALTERNATES by A/B policy:
@@ -645,7 +667,7 @@ static AFTER_BOOT void hokku_do_ota(const char *server_ver)
         return;
     }
 #if HOKKU_BIGME_F13
-    if (!f13_download(url, iop, upd)) {
+    if (!f13_download(url, iop, upd, replace_factory ? server_ver : NULL)) {
 #else
     if (ota_get_image(OTA_PROTOCOL_HTTP, url) != OTA_STATUS_OK) {
 #endif
@@ -725,7 +747,7 @@ void hokku_ota_manual(void)
         return;
     }
     hlog("hokku: manual OTA requested from console\n");
-    hokku_do_ota("manual");                    /* reboots on success */
+    hokku_do_ota("manual", false);             /* never replace factory from the console */
     OS_MutexUnlock(&g_ota_lock);               /* only reached if OTA failed */
 }
 
@@ -1032,9 +1054,17 @@ static AFTER_BOOT void do_refresh(hokku_fetch_result_t *res)
         && hokku_ab_ready()
 #endif
     ) {
+        bool replace_factory = false;
+#if HOKKU_BIGME_F13
+        /* Both fields must arrive on this same poll. Never persist consent
+         * in config or infer it from the presence of an update alone. */
+        char consent[128];
+        replace_factory = read_resp_header_str(params.pHTTP, HOKKU_HDR_REPLACE_FACTORY,
+                                               consent, sizeof(consent)) && !strcmp(consent, "1");
+#endif
         hlog("hokku: firmware update signalled -> %s\n", fw_update);
         HTTPC_close(&params);
-        hokku_do_ota(fw_update);
+        hokku_do_ota(fw_update, replace_factory);
         res->ota_failed = true;
         return;
     }
@@ -1332,7 +1362,7 @@ static void hokku_refresh_wait(uint32_t ms)
             slice = 5000;
 #endif
         if (OS_SemaphoreWait(&g_refresh_kick, slice) == OS_OK) {
-            hlog("hokku: network came (back) up — refreshing now\n");
+            hlog("hokku: refresh requested — fetching now\n");
             return;
         }
         ms -= slice;
@@ -2007,7 +2037,8 @@ AFTER_BOOT void hokku_status_print(void)
 #if HOKKU_RESCUE_HATCH
     printf("status: fallback=%s\n", g_arm_result);
     printf("status: provision=ready\n");
-    printf("status: ota=%s\n", hokku_ab_ready() ? "ready" : "blocked");
+    printf("status: ota=%s\n", !hokku_ab_ready() ? "blocked" :
+           g_factory_fallback ? "factory-consent-required" : "ready");
 #else
     {
         image_cfg_t cfg;
@@ -2277,6 +2308,19 @@ AFTER_BOOT int hokku_cfg_lock(void)
         return 1;
     hokku_cfg_unlock();
     return 0;
+}
+
+/* Request a normal server poll, not an unconditional firmware download.
+ * The refresh thread owns the HTTP transaction and any subsequent flash. */
+AFTER_BOOT int hokku_poll_now(void)
+{
+    if (!hokku_cfg_lock())
+        return 0;
+    int ok = !g_ota_pending && !g_rollback_armed && led_usb_present() &&
+             !hokku_interactive_engaged(1) && OS_SemaphoreIsValid(&g_refresh_kick) &&
+             OS_SemaphoreRelease(&g_refresh_kick) == OS_OK;
+    hokku_cfg_unlock();
+    return ok;
 }
 
 AFTER_BOOT int hokku_provision(const char *url)

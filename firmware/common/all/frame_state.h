@@ -30,8 +30,9 @@ typedef struct {
     bool        cal_known;        /* whether cal_ppm carries a value */
     int         cal_ppm;          /* deep-sleep drift correction, ppm; OMITTED when !cal_known */
     bool        wifi_cached;      /* last connect used the fast-reconnect cache */
-    bool        ota_blocked;      /* e.g. F13 with the factory fallback still on board */
+    bool        ota_blocked;      /* no safe update target */
     bool        ota_trial;        /* first poll is not proof of a successful update */
+    bool        ota_oem;          /* updating would replace the onboard factory copy */
 } frame_state_t;
 
 /* A battery reading outside this range is a failed or floating ADC read, not a

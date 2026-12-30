@@ -10,8 +10,8 @@ typedef enum {
 } f13_slot_kind_t;
 
 /* Production, usable before XIP. Pass the live image_get_ota_param() object.
- * Checks geometry, AWIH checksums and identity, not authenticity. Only allow
- * the original slot-0 image as a boot fallback, never as an OTA target. */
+ * Checks geometry, AWIH checksums and identity, not authenticity. A factory
+ * verdict is valid only for slot 0, never for an incoming update. */
 f13_slot_kind_t f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int allow_factory);
 
 /* Bounded raw FDCM read, before SDK state loading. Only use *rec on success;

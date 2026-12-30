@@ -110,6 +110,17 @@ extern int hokku_console_ready(void);
 extern int hokku_provision(const char *url);
 extern int hokku_cfg_lock(void);
 extern void hokku_cfg_unlock(void);
+extern int hokku_poll_now(void);
+
+static enum cmd_status cmd_poll_exec(char *cmd)
+{
+    if (*cmd)
+        return CMD_STATUS_INVALID_ARG;
+    if (!hokku_poll_now())
+        return CMD_STATUS_FAIL;
+    cmd_write_respond(CMD_STATUS_OK, "OK poll requested");
+    return CMD_STATUS_ACKED;
+}
 
 static enum cmd_status cmd_safe_upgrade(char *cmd)
 {
@@ -331,6 +342,7 @@ static enum cmd_status cmd_interactive_exec(char *cmd)
 static const struct cmd_data g_main_cmds[] = {
 #if HOKKU_BIGME_F13
     { "provision", cmd_provision_exec },
+    { "poll",    cmd_poll_exec },
 #else
     { "net",     cmd_net_exec },
     { "wifi",    cmd_wifi_exec },

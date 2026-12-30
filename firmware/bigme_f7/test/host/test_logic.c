@@ -551,7 +551,7 @@ static void test_ota_guard_rejects_when_no_ota_param(void)
 {
     reset_all_mocks();
     _mock_image_ota_param = NULL;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0, "ota_guard: refuses when image_get_ota_param() is NULL");
 }
 static void test_ota_guard_rejects_write_below_bootloader(void)
@@ -563,7 +563,7 @@ static void test_ota_guard_rejects_write_below_bootloader(void)
     g_test_iop.img_max_size = 100;
     _mock_image_running_seq = 0; /* upd = 1 */
     _mock_image_ota_param = &g_test_iop;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0,
           "ota_guard: refuses a write target below the bootloader");
 }
@@ -576,7 +576,7 @@ static void test_ota_guard_rejects_write_past_config_partition(void)
     g_test_iop.img_max_size = 2000; /* 2000*1024 pushes the end past 0x300000 */
     _mock_image_running_seq = 0;
     _mock_image_ota_param = &g_test_iop;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0,
           "ota_guard: refuses a write whose end runs into the config partition");
 }
@@ -590,7 +590,7 @@ static void test_ota_guard_allows_seq0_to_seq1_direction(void)
     _mock_image_running_seq = 0; /* running seq0 -> writes slot1 */
     _mock_image_ota_param = &g_test_iop;
     _mock_ota_init_result = OTA_STATUS_ERROR; /* stop right after the guard passes */
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 1,
           "ota_guard: allows the seq0->seq1 direction (running seq0 writes slot1)");
 }
@@ -604,7 +604,7 @@ static void test_ota_guard_allows_seq1_to_seq0_direction(void)
     _mock_image_running_seq = 1; /* running seq1 -> writes slot0 */
     _mock_image_ota_param = &g_test_iop;
     _mock_ota_init_result = OTA_STATUS_ERROR;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 1,
           "ota_guard: allows the seq1->seq0 direction, addr==bl_size boundary included");
 }
@@ -1152,7 +1152,7 @@ static void test_ota_refused_while_pending(void)
     g_test_iop.img_max_size = 1500;
     _mock_image_ota_param = &g_test_iop;
     g_ota_pending = 1;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_init_called == 0 && _mock_epd_text_calls == 0,
           "ota: refused while this image is unconfirmed (the other slot is its rollback)");
 }
@@ -1167,7 +1167,7 @@ static void test_ota_success_marks_new_slot_pending(void)
     _mock_fdcm_open_fail = 0;
     _mock_image_ota_param = &g_test_iop;
     _mock_image_running_seq = 0;                  /* writes slot 1 */
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(hokku_state_get()->ota_pending == 2 && _mock_ota_reboot_called == 1,
           "ota: the new slot is marked unconfirmed before the reboot");
     CHECK(strcmp(_mock_epd_text, HOKKU_MSG_OTA_DONE) == 0 && _mock_epd_text_calls == 2,
@@ -1175,7 +1175,7 @@ static void test_ota_success_marks_new_slot_pending(void)
 
     reset_all_mocks();
     _mock_image_ota_param = &g_test_iop;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(!_mock_ota_verify_image_called && !_mock_ota_reboot_called &&
           !hokku_state_get()->ota_pending && strstr(_mock_epd_text, "(state)"),
           "ota: missing state store must not select an untracked image");
@@ -1183,7 +1183,7 @@ static void test_ota_success_marks_new_slot_pending(void)
     reset_all_mocks();
     _mock_image_ota_param = &g_test_iop;
     _mock_ota_get_image_result = OTA_STATUS_ERROR;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(hokku_state_get()->ota_pending == 0 && strstr(_mock_epd_text, "(download)"),
           "ota: a failed download leaves nothing pending and says so");
 }
@@ -1199,7 +1199,7 @@ static int ota_with_image(image_seq_t running, const void *img, uint32_t len)
     _mock_fdcm_open_fail = 0;
     _mock_image_ota_param = &g_test_iop;
     _mock_image_running_seq = running;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     return _mock_ota_verify_image_called;
 }
 
@@ -1224,7 +1224,7 @@ static void test_ota_image_identity(void)
     mock_image_write(&g_test_iop, 1, old_f7, sizeof(old_f7));
     ((section_header_t *)&_mock_flash[0x181000])->header_chksum = 0xDEAD;
     _mock_image_ota_param = &g_test_iop;
-    hokku_do_ota("1.0");
+    hokku_do_ota("1.0", false);
     CHECK(_mock_ota_verify_image_called == 0, "ota: an image with a corrupt app header is refused");
 }
 

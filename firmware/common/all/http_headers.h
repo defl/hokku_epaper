@@ -20,5 +20,6 @@
 #define HOKKU_HDR_SLEEP_SECONDS   "X-Sleep-Seconds"     /* hokku_sleep_seconds_parse */
 #define HOKKU_HDR_SERVER_TIME     "X-Server-Time-Epoch" /* hokku_server_epoch_parse */
 #define HOKKU_HDR_FW_UPDATE       "X-Firmware-Update"   /* version to OTA to */
+#define HOKKU_HDR_REPLACE_FACTORY "X-Replace-Factory"   /* F13 first OTA only */
 #define HOKKU_HDR_SLEEP_CAL_PPM   "X-Sleep-Cal-PPM"     /* hokku_cal_seed_parse */
 #define HOKKU_HDR_SLEEP_CAL_N     "X-Sleep-Cal-N"
