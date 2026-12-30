@@ -174,5 +174,41 @@ end-to-end run of the public installer. The case stayed closed.
   and returned the normal schedule. This measures one request interval,
   not oscillator drift, sleep current or the quality of the second image.
 
-The factory application and loader were preserved. No slot pairing, OTA,
-physical demotion to 1.2.5 or sleep-current measurement was attempted.
+### Wireless updates in both directions
+
+The same frame subsequently ran two server-triggered OTA transfers. The
+owner accepted the loss of the onboard factory copy. The host kept both
+original dumps. The firmware library was mounted read-only in the server
+and downloads were compared with the following files before scheduling:
+
+| Build | Source | SHA-256 of the tested image |
+|---|---|---|
+| 1.2.8 | `97ca5f1` | `3d5a2580c85c000bc18fb5452b82d6763d48de5623391157476997fee2479ac6` |
+| 1.2.9 | `fe5980e` | `67a99f97cf65019c0796689a0ddafc69441d175c02b4afed6f0069f72e86fbcd` |
+
+- **USB prerequisite:** 1.2.7 could not replace stock over the air. With
+  stock selected, 94 changed sectors in slot 1 were verified. Settings
+  stayed intact. A separate readback preceded activation. The owner saw a
+  new picture with both halves correct. The 1.2.8 hatch acknowledged and
+  entered ROM; both full slots were verified before proceeding.
+- **Slot 1 → 0:** an explicitly authorised same-build 1.2.8 reflash replaced
+  the factory application. The command on USB was `poll`, not a firmware
+  transfer. UART reported slot 0 pending with VERIFIED slot 1, then slot 0
+  confirmed with VERIFIED slot 0 and no pending record. Both complete app
+  windows matched the tested 1.2.8 bytes. Slot 0 also cold-booted. Version
+  alone could not distinguish that result from rollback to slot 1.
+- **Slot 0 → 1:** a second server update delivered 1.2.9. UART reported slot 1
+  pending with VERIFIED slot 0, then slot 1 confirmed with VERIFIED slot 1.
+  On each update the server reported the trial before clearing the request
+  on a later confirmed poll. Final readback matched 1.2.8 in slot 0, 1.2.9
+  in slot 1 and the original loader and protected regions. `adopt-ota`
+  reconciled the host journal without a device write.
+- **After cold boot:** a USB poll received 180 seconds. With USB then removed,
+  the next request arrived 184 seconds later on battery, with `wake=timer`,
+  `ota_slot=1`, OTA ready and no trial marker. The server served another
+  photo and returned the normal schedule.
+
+These trials did not intentionally induce a failed wireless boot on the
+paired frame. Automatic return to stock was tested **before** conversion.
+Post-conversion repair and factory reconstruction were exercised in
+simulation only. Independent recovery and sleep current remain unverified.

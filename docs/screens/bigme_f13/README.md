@@ -8,10 +8,11 @@ A second slot and a good backup are not sufficient to get back in.
 One unit ran the guarded profile and then the production profile with stock
 preserved. On 1.2.7 it returned to factory firmware twice: once automatically
 when no photo was available and once through early USB rescue. A later boot
-displayed a portrait photo and confirmed slot 1. OTA stayed blocked. These
-were supervised operations with explicit acceptance of the early-boot risk,
-**not** independent recovery or a field test of the public installer. See the
-[measurements](hardware_facts.md#production-profile-with-factory-fallback).
+displayed a portrait photo and confirmed slot 1. Subsequent builds completed
+[wireless updates in both directions](hardware_facts.md#wireless-updates-in-both-directions),
+replacing the factory application but not the loader. These were supervised
+operations with explicit acceptance of the early-boot risk, **not** independent
+recovery or an end-to-end field test of the public installer.
 
 This port tracks [#78](https://github.com/defl/hokku_epaper/issues/78).
 It targets the 13.3-inch XR872 frame, not the F7, F7 Pro or a Huessen.
