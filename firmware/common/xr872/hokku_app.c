@@ -1,34 +1,11 @@
 /*
- * Hokku EPaper firmware for the XR872 screens — one application, built per
- * screen by a thin target directory that supplies the hardware:
- *   firmware/bigme_f7/   Bigme F7  (XR872AT + EK79655, 800x480)
- *   firmware/bigme_f13/  Bigme F13 (XR872AT, 13.3" 1200x1600, HOKKU_BIGME_F13)
- * Each target provides board.h (board id, default screen name, flash
- * addresses, hokku_battery_mv), hokku_version.h (FIRMWARE_VERSION), epd.h/epd.c
- * (panel), led.h/led.c and prj_config.h. Behaviour differences are compile-time
- * features, listed under "Per-screen features" below; the F7 build has none of
- * them and behaves exactly as before this file was shared.
+ * Shared XR872 application. Each board supplies the panel, power handling,
+ * battery measurement and flash layout. F7 uses its existing Wi-Fi console;
+ * F13 uses binary provisioning and checks both the peer and boot journal.
  *
- * Flow:
- *   platform_init(); the boot cfg + watchdog handling is in "A/B try-boot
- *   rollback" below. main() loads config + state, connects WiFi from the saved
- *   sysinfo credentials and starts the refresh thread, which loops:
- *     wait for the network -> POST /hokku/screen/ -> stream the 192000-byte
- *     4bpp body into the EPD -> act on the reply exactly like every other
- *     screen (common/all: fetch_outcome, schedule, messages, ota_confirm) ->
- *     hibernate (battery) or wait (USB) until the server's next fetch time.
- *
- * WiFi provisioning via UART console:
- *   wifi <ssid> <password>
- *
- * A trial image (HOKKU_TRIAL=1, Bigme F13 only) is a different program built
- * from this file: level0 puts the image in the other slot back in charge and
- * verifies that by reading the boot cfg back, or enters the ROM download mode;
- * The default trial then offers `status` and `upgrade`. Separate bench
- * variants exercise watchdog expiry or an explicitly requested USB frame.
- * The network diagnostic uses volatile settings. Only its separately
- * marked guarded variant can persist settings and schedule another boot.
- * Neither runs the production application, LEDs or OTA.
+ * Production polls the server, streams the board's packed frame and sleeps
+ * or waits until the next refresh. F13 trial builds return boot selection to
+ * stock before XIP and do not run the production refresh or OTA paths.
  */
 
 #ifndef HOKKU_TRIAL
@@ -105,35 +82,9 @@
 #endif /* !HOKKU_TRIAL */
 
 /*
- * Per-screen features (compile time). HOKKU_BIGME_F13 is set by the F13 build
- * (firmware/bigme_f13/gcc/Makefile, and its host tests):
- *   HOKKU_PANEL_FRAME_API  the panel driver has epd_begin_frame/epd_abort_frame/
- *                          epd_sleep and an epd_refresh that reports failure;
- *                          the F7 keeps its original epd_send_cmd(0x10) calls.
- *   HOKKU_REQUIRE_MARKER   an OTA image must carry this screen's target marker
- *                          and the production marker (else any marked foreign
- *                          or trial image is still refused, unmarked passes).
- *   HOKKU_CONFIRM_BY_TAG   an image confirms itself only once it is recorded as
- *                          confirmed (state.h confirmed_*): a USB-flashed image
- *                          stays pending until a successful fetch (with a
- *                          displayed frame when falling back to stock).
- *                          The F7 confirms a USB-flashed
- *                          image at the boot milestone.
- *   HOKKU_RESCUE_HATCH     platform_init_level0 arms ROM-on-reset and the
- *                          watchdog, opens the hatch before flash init, then
- *                          checks their results, the exact boot header and
- *                          the boot cfg before writing it and reads it back
- *                          after (production: arms only on a verified
- *                          readback; trial: see below).
- *   HOKKU_TRIAL            (F13 only, `HOKKU_TRIAL=1` build) a one-boot
- *                          trial: level0 arms ROM-on-reset and a watchdog
- *                          before anything else, requires that slot 1 was
- *                          started by a VERIFIED boot cfg, points the boot cfg
- *                          at slot 0, reads it back and only then disarms
- *                          ROM-on-reset; any failure enters the ROM download
- *                          mode. Only the guarded installation can subsequently
- *                          write settings and reselect slot 1 for a timer wake.
- *                          Default commands: `status` and `upgrade`.
+ * The F7 must continue to accept legacy unmarked OTA images. The F13
+ * requires marked production images, checks panel completion, and ties
+ * confirmation to a specific build and slot. Its rescue hatch runs before XIP.
  */
 #if HOKKU_BIGME_F13
 #define HOKKU_PANEL_FRAME_API   1
@@ -335,54 +286,19 @@ static void hokku_screen_mac_str(char *out, size_t len)
 #endif /* !HOKKU_TRIAL */
 
 /*
- * A/B try-boot rollback state.
+ * g_boot_seq is the running slot, captured before changing the selector.
+ * A VERIFIED selector is persistent, not a one-shot trial. While rollback
+ * is armed, any reset (including a hibernation wake) boots the peer.
  *
- * g_boot_seq is the image sequence the bootloader launched US from (captured in
- * platform_init_level0 before we touch the OTA cfg). g_rollback_armed is set once
- * we have (a) repointed the OTA cfg at the OTHER (known-good) slot and (b) started
- * the watchdog; it stays set until the cfg points back at our own slot.
+ * The F7 selects a valid peer before starting the watchdog. The F13 starts
+ * the watchdog with ROM-on-reset before the hatch and clears that flag only
+ * after verifying the fallback, or at the milestone on a degraded boot.
+ * The watchdog stops at the boot milestone; a fetch can outlast it.
  *
- * The semantics, as the bootloader sees them. The OTA cfg (fdcm at 0x180000,
- * image_cfg_t {seq, state}) names the slot the bootloader launches on EVERY
- * reset — power-on, watchdog, HAL_WDG_Reboot, and every hibernation wake, which
- * on this SoC is a full reboot through the bootloader. Each boot:
- *   level0  F7: cfg -> valid peer, then start watchdog (16 s).
- *           F13: start watchdog with ROM-on-reset before the hatch. Require
- *           exact layout, VERIFIED running slot and a trusted fallback;
- *           clear ROM-on-reset only after reading back its selection.
- *           Without a trusted peer, only the already confirmed build can
- *           continue, with ROM-on-reset through the boot milestone.
- *   main()  boot milestone (XIP, SDK init, console up): watchdog stopped
- *           (hokku_rollback_boot_ok). A normally booted image points the cfg
- *           back at itself here (hokku_rollback_commit): it is confirmed.
- * So a reset of a confirmed image reboots it; a reset while the cfg still points
- * at the other slot boots the other slot.
- *
- * An image an OTA just installed is NOT confirmed at the boot milestone: its cfg
- * stays on the previous slot until a qualifying fetch (common/all/ota_confirm.h;
- * F13 with factory fallback requires DISPLAY). The state record carries
- * the marker hokku_do_ota() set for it ("slot N, not confirmed"). Consequences:
- *   - the confirm-or-rollback decision completes in this first boot, before any
- *     hibernation: a hibernation wake while unconfirmed IS a rollback;
- *   - out of attempts -> HAL_WDG_Reboot() -> the previous slot boots;
- *   - a crash, a power cycle or power loss while unconfirmed -> the previous
- *     slot boots (F13 quarantines a pending peer; F7 drops its marker);
- *   - a crash before the milestone -> the watchdog, exactly as before.
- * The watchdog is stopped at the milestone either way: the confirm attempts run
- * minutes (WiFi, a 90 s HTTP timeout, a 30 s panel refresh), far past its 16 s.
- * A hang after the milestone therefore waits for a power cycle, which then boots
- * the previous slot (the ESP32 boards behave the same: their task watchdog does
- * not reset either). On the F7 an image flashed over USB carries no marker and
- * confirms at the milestone, as before. On screens with HOKKU_CONFIRM_BY_TAG
- * (the F13) only an image already recorded as confirmed in its slot does; any
- * other image (a USB flash included) is pending exactly like an OTA'd one. A
- * trial image (HOKKU_TRIAL) is never confirmed: it runs from slot 1 only,
- * and level0 requires verified selection of slot 0 before XIP. Only the
- * guarded variant can later schedule another trial boot.
- *
- * On the Bigme F7 target unit the candidate lives in slot 0 and the live OEM
- * firmware in slot 1, so g_boot_seq==0 and the rollback target is seq 1. The logic
- * is unit-agnostic: the good slot is always (g_boot_seq + 1) % IMAGE_SEQ_NUM.
+ * Previously confirmed images reselect themselves at the milestone. An OTA
+ * candidate must first reach the server. F13 also treats an unrecorded USB
+ * build as pending and requires a displayed frame for a factory fallback.
+ * Confirm or reboot before sleeping. A diagnostic trial never confirms.
  */
 static image_seq_t g_boot_seq;
 static int         g_rollback_armed = 0;
@@ -398,46 +314,7 @@ static const char *g_arm_result = "not attempted";
 #define HOKKU_ARM_RESULT(s)     ((void)0)
 #endif
 
-/*
- * Phase B0 — brick-safe watchdog-semantics bench test.
- *
- * Set HOKKU_B0_WDGTEST to 1 to build the B0 test firmware (a one-off). It does NOT
- * arm the A/B rollback (never repoints the OTA cfg), so the device just reboots into
- * itself. Purpose: prove the load-bearing assumption that a HAL_WDG_Init(WDG_EVT_RESET)
- * TIMEOUT (not HAL_WDG_Reboot) yields a full system reset that re-enters the bootloader
- * with CPUA_BOOT_FLAG == COLD_RESET (0). The community SDK source cannot establish this
- * (its ROM WDG_HwInit has no XR872 WDG->CFG path), so we measure it on the real silicon.
- *
- * On cold boot: print the reset registers, arm WDG (RESET, 2 s), then hang (no feed).
- * After the timeout, if the assumption holds we reboot through the bootloader and land
- * here again with a watchdog reset-source bit set and boot flag 0 -> print CONFIRMED and
- * halt. If it drops to BROM instead, the assumption is false (caught safely, USB-recoverable).
- */
-#define HOKKU_B0_WDGTEST 0
-
-/* Reset-cause registers, captured raw in level0 (earliest app code) to avoid any
- * later SDK clear. Addresses from hal_prcm.h / hal_wdg.h (arch v2). */
-#define PRCM_CPUA_BOOT_FLAG_REG   (*(volatile uint32_t *)0x40040100U)
-#define PRCM_CPUA_BOOT_ARG_REG    (*(volatile uint32_t *)0x40040108U)
-#define PRCM_CPU_RESET_SOURCE_REG (*(volatile uint32_t *)0x40040218U)
-#define WDG_CFG_REG               (*(volatile uint32_t *)0x40040954U)  /* TIMER_BASE+0xA0+0xB4 */
-#define RST_SRC_PWRON_BIT         (1U << 0)
-#define RST_SRC_WDG_ALL_BIT       (1U << 8)
-#define RST_SRC_WDG_CPU_MASK      (0x3U << 9)
-
-#if HOKKU_B0_WDGTEST
-static uint32_t g_b0_rst_src, g_b0_boot_flag, g_b0_boot_arg, g_b0_wdg_cfg;
-#endif
-
 #if !HOKKU_TRIAL   /* OTA, panel frames, fetches, confirmation, refresh thread, net events */
-/*
- * Derive the firmware.bin URL from the configured screen server_url, e.g.
- *   "http://host:port/hokku/screen/" -> "http://host:port/hokku/firmware.bin?model=bigme_f7"
- * by keeping everything up to and including "/hokku/" and appending the OTA path.
- */
-/* Model-tagged firmware endpoint from the server base URL. Delegates to the
- * shared (SoC-agnostic) derivation in common/all — same algorithm this used to
- * inline (anchor on /hokku/, raw fallback). */
 static void hokku_build_firmware_url(char *out, size_t outsz)
 {
     char path[64];
@@ -1904,51 +1781,6 @@ static void hokku_trial_arm(int init_ok)
 }
 #endif /* HOKKU_TRIAL */
 
-#if HOKKU_B0_WDGTEST
-/* Phase B0 watchdog-semantics test. Prints reset cause; on a cold/power-on boot it
- * arms WDG_EVT_RESET (2 s) and hangs; on a watchdog-induced boot it reports and halts. */
-static void hokku_b0_wdgtest(void)
-{
-    int pwron   = !!(g_b0_rst_src & RST_SRC_PWRON_BIT);
-    int wdg_all = !!(g_b0_rst_src & RST_SRC_WDG_ALL_BIT);
-    int wdg_cpu = (g_b0_rst_src & RST_SRC_WDG_CPU_MASK) >> 9;
-
-    printf("\nB0: reset_source=0x%08x (pwron=%d wdg_all=%d wdg_cpu=%d)\n",
-           (unsigned)g_b0_rst_src, pwron, wdg_all, wdg_cpu);
-    printf("B0: boot_flag=0x%x (0==COLD_RESET) boot_arg=0x%08x wdg_cfg=0x%08x\n",
-           (unsigned)g_b0_boot_flag, (unsigned)g_b0_boot_arg, (unsigned)g_b0_wdg_cfg);
-
-    if (wdg_all || wdg_cpu) {
-        /* Loop-print the verdict so a UART capture started any time after the
-         * CH340 re-enumerates (post power-on) will catch it. No re-arm. */
-        const char *verdict = (wdg_all && g_b0_boot_flag == 0)
-            ? "PASS — rollback reset semantics are SAFE"
-            : "FAIL — DO NOT trust rollback";
-        while (1) {
-            printf("B0: *** WATCHDOG RESET CONFIRMED — bootloader ran, app re-reached. ***\n");
-            printf("B0: WDG timeout %s a full system reset; boot_flag %s COLD_RESET.\n",
-                   wdg_all ? "PRODUCED" : "did NOT produce (CPU-only)",
-                   g_b0_boot_flag == 0 ? "==" : "!=");
-            printf("B0: F1 verdict: %s\n", verdict);
-            OS_MSleep(2000);
-        }
-    }
-
-    printf("B0: cold/power-on boot — arming HAL_WDG_Init(WDG_EVT_RESET, 2s)+Start, then hanging.\n");
-    printf("B0: expect a reset in ~2 s; watch for the bootloader log + this app re-running.\n");
-    {
-        WDG_InitParam wdg;
-        memset(&wdg, 0, sizeof(wdg));
-        wdg.hw.event      = WDG_EVT_RESET;
-        wdg.hw.timeout    = WDG_TIMEOUT_2SEC;
-        wdg.hw.resetCycle = WDG_DEFAULT_RESET_CYCLE;
-        HAL_WDG_Init(&wdg);
-        HAL_WDG_Start();
-    }
-    while (1) { }   /* hang, no feed -> watchdog must fire */
-}
-#endif /* HOKKU_B0_WDGTEST */
-
 #if HOKKU_RESCUE_HATCH
 /*
  * `status`: the boot cfg as it reads right now and the slot it selects. Per
@@ -2127,16 +1959,7 @@ void platform_init_level0(void)
     /* Cached from image_init's cfg read; capture BEFORE hokku_rollback_arm()
      * repoints the persisted cfg, so it reflects the slot we actually booted. */
     boot_seq = (uint32_t)image_get_running_seq();
-#if HOKKU_B0_WDGTEST
-    /* Capture reset-cause registers as early as possible (raw, no HAL/XIP dependency)
-     * and do NOT arm the A/B rollback — B0 must keep the cfg pointing at itself. */
-    g_b0_rst_src   = PRCM_CPU_RESET_SOURCE_REG;
-    g_b0_boot_flag = PRCM_CPUA_BOOT_FLAG_REG & 0xF;
-    g_b0_boot_arg  = PRCM_CPUA_BOOT_ARG_REG;
-    g_b0_wdg_cfg   = WDG_CFG_REG;
-#else
-    hokku_rollback_arm();                     /* repoint cfg to good slot + arm WDG */
-#endif
+    hokku_rollback_arm();
     {
         uint32_t xip_off = hokku_xip_offset(boot_seq);   /* per-slot: booted slot's app_xip */
         HAL_Xip_Init(0, xip_off);            /* sets read mode + BIAS_ADDR0 */
@@ -2369,10 +2192,6 @@ int main(void)
     printf("hokku: slot %d, fallback %s\n", (int)g_boot_seq, g_arm_result);
 #endif
 
-#if HOKKU_B0_WDGTEST
-    hokku_b0_wdgtest();   /* hangs on cold boot (WDG fires); reports+returns on WDG boot */
-    return 0;
-#else
     observer_base *net_ob;
 
     /* Runtime state (schedule, drift calibration, boot count, OTA marker). */
@@ -2474,6 +2293,5 @@ int main(void)
 #endif
 
     return 0;
-#endif
 }
 #endif /* HOKKU_TRIAL */

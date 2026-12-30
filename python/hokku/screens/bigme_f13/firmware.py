@@ -1,22 +1,4 @@
-"""Locate and validate the bundled Bigme F13 (XR872) firmware image.
-
-The release artifact is ``hokku-bigme_f13-<version>.img``: one AWIH image, the
-same container the F7 uses. The F7 and the F13 share the SoC, the CH340 bridge
-and the AWIH boot-header layout, so a renamed F7 image looks plausible on the
-outside. A file only counts as F13 firmware when
-:func:`hokku.screens.bigme_f13.bootstrap.validate_image` accepts its bytes: a
-structurally valid AWIH container whose app section carries the NUL-terminated
-``HOKKU_TARGET:bigme_f13;`` marker. Files that fail are left out of every
-listing, never picked as the bundled default and never served, so neither a
-renamed F7 image nor a truncated download can reach an F13.
-
-Validation reads the whole file, so its result is cached per (path, mtime,
-size). The firmware library lists these files on every screen poll.
-
-Searched for in the shared bundled dirs (see
-:data:`hokku.common.firmware_paths.BUNDLED_FIRMWARE_DIRS`): the repo's
-``firmware/release/`` first, then ``/usr/share/hokku-server/firmware/``.
-"""
+"""Locate production F13 images. Never select by filename or AWIH magic alone."""
 
 from __future__ import annotations
 
@@ -115,19 +97,12 @@ def bundled_firmware_version() -> str | None:
     return m.group(1) if m else None
 
 
-def app_image_from_file(path: Path) -> bytes:
-    """The OTA image bytes from *path*, verbatim like the F7: the device's OTA
-    client skips the bootloader itself.
-
-    Not validated here: :func:`hokku.screens.firmware_registry.app_image_from_file`
-    validates the bytes it read, so one read is checked exactly once."""
-    return path.read_bytes()
+def app_image_from_file(path: Path) -> bytes | None:
+    """Validate this read, not a cached listing. The frame skips the loader."""
+    data = path.read_bytes()
+    return data if image_is_valid(data) else None
 
 
 def release_app_image() -> bytes | None:
-    """The bundled F13 OTA image bytes, or None if there is no valid one."""
     img = firmware_image_file()
-    if img is None:
-        return None
-    data = img.read_bytes()
-    return data if image_is_valid(data) else None
+    return app_image_from_file(img) if img else None

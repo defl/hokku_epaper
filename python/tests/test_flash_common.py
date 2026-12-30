@@ -620,6 +620,8 @@ def test_firmware_bin_refuses_an_f13_build_named_as_f7(app_config, tmp_path, mon
     f13_as_f7 = tmp_path / "hokku-bigme_f7-1.0.0.img"
     f13_as_f7.write_bytes(b"AWIH" + b"\x00" * 16 + b"HOKKU_TARGET:bigme_f13;\x00")
     monkeypatch.setattr(bigme_f7, "firmware_image_file", lambda: f13_as_f7)
+    monkeypatch.setattr(bigme_f7, "bundled_firmware_version", lambda: "1.0.0")
+    assert flask_app_mod.firmware_registry.bundled_firmware_versions()["bigme_f7"] is None
     client = _client(_bare_state(app_config), tmp_path)
     assert client.get("/hokku/firmware.bin?model=bigme_f7").status_code == 404
 

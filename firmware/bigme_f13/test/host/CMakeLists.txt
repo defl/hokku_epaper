@@ -11,10 +11,8 @@ if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Werror=implicit-function-declaration)
 endif()
 
-# test_f13.c #include-s the shared XR872 application (common/xr872/hokku_app.c)
-# and its helpers as one translation unit, built as the Bigme F13, against the
-# shared SDK mocks (common/xr872/test/mocks). Trial variants do not link
-# the production refresh thread, network or persistent config.
+# Build the shared application against SDK mocks in each supported mode.
+enable_testing()
 foreach(variant f13 f13_trial f13_watchdog f13_panel_guard f13_network_guard
                 trial_join trial_fetch guarded_join guarded provision fallback)
     if(variant MATCHES "^(provision|fallback)$")
@@ -33,6 +31,7 @@ foreach(variant f13 f13_trial f13_watchdog f13_panel_guard f13_network_guard
         ../../../common/all
         ../../../common/xr872
     )
+    add_test(NAME ${variant} COMMAND test_${variant})
 endforeach()
 target_compile_definitions(test_f13 PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=0)
 target_compile_definitions(test_f13_trial PRIVATE HOKKU_BIGME_F13=1 HOKKU_TRIAL=1)
@@ -43,19 +42,7 @@ foreach(variant guarded guarded_join trial_fetch)
     target_compile_definitions(test_${variant} PRIVATE HOKKU_GUARDED=1)
 endforeach()
 
-enable_testing()
-add_test(NAME f13       COMMAND test_f13)
-add_test(NAME f13_trial COMMAND test_f13_trial)
-add_test(NAME f13_watchdog COMMAND test_f13_watchdog)
 set_tests_properties(f13_watchdog PROPERTIES TIMEOUT 5)
-add_test(NAME f13_panel_guard COMMAND test_f13_panel_guard)
-add_test(NAME f13_network_guard COMMAND test_f13_network_guard)
-add_test(NAME trial_join COMMAND test_trial_join)
-add_test(NAME trial_fetch COMMAND test_trial_fetch)
-add_test(NAME guarded_join COMMAND test_guarded_join)
-add_test(NAME guarded COMMAND test_guarded)
-add_test(NAME provision COMMAND test_provision)
-add_test(NAME fallback COMMAND test_fallback)
 
 # The F13 panel/LED/battery driver tests (simulated board), in the same ctest run.
 add_subdirectory(../panel panel)

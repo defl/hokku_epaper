@@ -4,13 +4,10 @@
 
 ### Experimental
 
-- [Bigme F13](docs/screens/bigme_f13/README.md): 13.3" rendering, board firmware
-  1.2.6 and local USB tools for one verified stock layout. The production
-  profile adds dashboard identity, naming, telemetry, clock correction,
-  adaptive retries, USB control and automatic startup. Wireless updates
-  require two production slots; the factory app cannot be erased by an OTA
-  request. Distribution remains gated on physical validation. The web UI
-  guides local setup rather than writing an unverified frame.
+- [Bigme F13](docs/screens/bigme_f13/README.md): 13.3" rendering, local USB
+  setup and firmware 1.2.9. Wireless updates worked in both directions on
+  one frame. The first update replaces the factory app and requires explicit
+  confirmation. Independent recovery is unproven; no F13 image is bundled.
 - Bigme F7 1.2.19 rejects trial and wrong-model OTA images, adds `status` to
   the serial console and no longer logs Wi-Fi names. The two Bigme models
   share a USB ID; select the correct model before connecting.
@@ -39,7 +36,7 @@
 
 ### Firmware
 
-- `bigme_f7` **1.2.16 → 1.2.17**, `huessen_epf1301` **1.2.27 → 1.2.28**,
+- `bigme_f7` **1.2.16 → 1.2.19**, `huessen_epf1301` **1.2.27 → 1.2.28**,
   `seeedstudio_e1004` **1.2.7 → 1.2.8** — shared behaviour (messages, schedule
   and drift correction, update confirmation).
 

@@ -21,8 +21,7 @@ from hokku.screens.bigme_f13 import bootstrap, link, transition
 CH340 = (0x1A86, 0x7523)
 STOCK_TRANSITIONS = ("promote", "refresh-production", "demote")
 TRANSITIONS = (
-    "promote",
-    "refresh-production",
+    *STOCK_TRANSITIONS,
     "adopt-ota",
     "pair-slots",
     "repair-slot",
@@ -30,7 +29,8 @@ TRANSITIONS = (
     "select-zero",
     "select-one",
 )
-WRITES = ("stage", "activate", "demote", "rescue-selector", "restore", *TRANSITIONS)
+IMAGE_OPERATIONS = ("stage", "activate", *TRANSITIONS)
+WRITES = (*IMAGE_OPERATIONS, "rescue-selector", "restore")
 
 EPILOG = """\
 Each step is its own BROM session and re-identifies the unit. Write steps list
@@ -190,18 +190,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("link-check requires --fast and a fresh --entry stock session")
     if args.budget is None:
         args.budget = 180 if op in STOCK_TRANSITIONS else bootstrap.DEFAULT_BUDGET
-    if op in ("stage", "activate", "demote", *TRANSITIONS) and (
-        args.image is None or not args.sha256
-    ):
+    if op in IMAGE_OPERATIONS and (args.image is None or not args.sha256):
         ap.error("stage and activate need --image and --sha256; so do slot transitions")
-    if args.image is not None and op not in (
-        "inspect",
-        "stage",
-        "activate",
-        "demote",
-        "restore",
-        *TRANSITIONS,
-    ):
+    if args.image is not None and op not in ("inspect", "restore", *IMAGE_OPERATIONS):
         ap.error("--image is only for inspect, stage, activate, restore and slot transitions")
     if op != "inspect" and not args.port:
         ap.error("Specify --port")
@@ -248,7 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bootstrap.validate_image(image)
         if op == "demote" and bootstrap._image_mode(image) != "guarded":
             raise ValueError("Demotion requires the exact previous guarded image")
-        if args.write and op in ("stage", "activate", "demote", *TRANSITIONS):
+        if args.write and op in IMAGE_OPERATIONS:
             state = bootstrap.load_state(args.backup, stock)
             proof = bootstrap.recovery_proof(state, args.recovery)
             if protected:

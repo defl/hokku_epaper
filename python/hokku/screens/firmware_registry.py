@@ -1,24 +1,9 @@
-"""Map a screen ``model_id`` to its OTA firmware provider.
+"""Map screen IDs to firmware providers.
 
-A provider is any module exposing:
-  * ``bundled_firmware_version() -> str | None``
-  * ``release_app_image() -> bytes | None``
-  * ``list_firmware_files(directory) -> list[(version, path)]``
-  * ``app_image_from_file(path) -> bytes | None``
-  * ``merged_firmware_file()`` (ESP32 ``.bin``) or ``firmware_image_file()``
-    (XR872 ``.img``)
-
-XR872 models (the Bigme F7 and F13) share an SoC, a USB bridge and the AWIH
-container, so a renamed image of one looks plausible for the other. Every
-``.img`` path below therefore checks contents per model, not just the AWIH magic:
-an image whose embedded ``HOKKU_TARGET:<model>;`` marker names a different model
-is refused everywhere (listing, bundled default, OTA bytes, download admission),
-and a provider with an ``image_is_valid(data)`` hook (the F13, whose images must
-carry their own marker) must also accept the bytes.
-
-Models without OTA firmware are simply absent from the registry (the lookups
-below return ``None``). This mirrors ``DISPLAY_REGISTRY``: adding OTA for a new
-model means implementing the two functions and adding one entry here.
+ESP32 providers slice the OTA app out of a merged binary. XR872 images are
+served whole, so verify the board and build mode before offering an image
+and again on the bytes actually served. Legacy F7 images can lack a marker;
+F13 images must pass the same structural checks as the USB installer.
 """
 
 from __future__ import annotations
@@ -55,59 +40,42 @@ _FIRMWARE_EXT = {
 _TARGET_MARKER_RE = re.compile(rb"HOKKU_TARGET:([a-z0-9_]+);\x00")
 
 
-def _img_bytes_ok(model_id: str, data: bytes) -> bool:
-    """True if *data* is an acceptable ``.img`` for *model_id*.
-
-    It must start with the AWIH magic, carry no target marker naming another
-    model, and pass the provider's own ``image_is_valid`` hook if it has one."""
-    if data[:4] != b"AWIH" or b"HOKKU_TRIAL:1;\0" in data:
-        return False
-    foreign = {m.decode() for m in _TARGET_MARKER_RE.findall(data)} - {model_id}
-    if foreign:
-        logger.warning("Refusing a %s image built for %s", model_id, ", ".join(sorted(foreign)))
-        return False
-    hook = getattr(_PROVIDERS[model_id], "image_is_valid", None)
-    return hook(data) if hook is not None else True
+def _f7_image_ok(data: bytes) -> bool:
+    return (
+        data.startswith(b"AWIH")
+        and b"HOKKU_TRIAL:1;\0" not in data
+        and b"HOKKU_GUARDED:1;" not in data
+        and all(m == b"bigme_f7" for m in _TARGET_MARKER_RE.findall(data))
+    )
 
 
 @functools.lru_cache(maxsize=128)
-def _img_file_ok(model_id: str, path: str, mtime_ns: int, size: int) -> bool:
-    # mtime_ns and size only key the cache: a replaced file gets a new entry.
+def _f7_file_ok(path: Path, mtime_ns: int, size: int) -> bool:
     try:
-        data = Path(path).read_bytes()
+        return _f7_image_ok(path.read_bytes())
     except OSError:
         return False
-    return _img_bytes_ok(model_id, data)
 
 
-def _img_file_ok_cached(model_id: str, path: Path) -> bool:
-    """:func:`_img_bytes_ok` for a file, cached per (path, mtime, size): listings
-    run on every screen poll and must not re-read every image each time."""
+def _img_file_ok(model_id: str, path: Path) -> bool:
+    # The F13 provider already caches its structural check. Do not read
+    # and checksum the whole file a second time when listing the library.
+    if model_id == "bigme_f13":
+        return bigme_f13_firmware.file_is_valid(path)
+    if model_id != "bigme_f7":
+        return False
     try:
         st = path.stat()
     except OSError:
         return False
-    return _img_file_ok(model_id, str(path), st.st_mtime_ns, st.st_size)
+    return _f7_file_ok(path, st.st_mtime_ns, st.st_size)
 
 
 def _valid_listing(model_id: str, entries: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
-    """Drop ``.img`` entries whose contents are not acceptable for *model_id*."""
-    if _FIRMWARE_EXT.get(model_id) != "img":
+    # F13 already filters its own directory before picking the highest version.
+    if model_id != "bigme_f7":
         return entries
-    return [(v, p) for v, p in entries if _img_file_ok_cached(model_id, p)]
-
-
-def _bundled_img_file(model_id: str) -> Path | None:
-    """The provider's bundled ``.img`` for *model_id*, or None if absent or its
-    contents are not acceptable for the model (e.g. a renamed image of another
-    model)."""
-    path = _PROVIDERS[model_id].firmware_image_file()
-    if path is None:
-        return None
-    if not _img_file_ok_cached(model_id, path):
-        logger.error("Bundled %s firmware %s failed validation; not using it", model_id, path.name)
-        return None
-    return path
+    return [(v, p) for v, p in entries if _img_file_ok(model_id, p)]
 
 
 def firmware_version_for(model_id: str | None) -> str | None:
@@ -117,7 +85,7 @@ def firmware_version_for(model_id: str | None) -> str | None:
     provider = _PROVIDERS[model_id]
     if _FIRMWARE_EXT[model_id] == "img":
         path = provider.firmware_image_file()
-        if path is not None and not _img_file_ok_cached(model_id, path):
+        if path is not None and not _img_file_ok(model_id, path):
             return None  # the bundled file is refused, so it has no version to offer
     return provider.bundled_firmware_version()
 
@@ -128,7 +96,7 @@ def release_app_image_for(model_id: str | None) -> bytes | None:
         return None
     provider = _PROVIDERS[model_id]
     if _FIRMWARE_EXT[model_id] == "img":
-        path = _bundled_img_file(model_id)
+        path = provider.firmware_image_file()
         return app_image_from_file(model_id, path) if path is not None else None
     return provider.release_app_image()
 
@@ -140,13 +108,14 @@ def release_file_for(model_id: str | None) -> Path | None:
         return None
     provider = _PROVIDERS[model_id]
     if _FIRMWARE_EXT[model_id] == "img":
-        return _bundled_img_file(model_id)
+        path = provider.firmware_image_file()
+        return path if path is not None and _img_file_ok(model_id, path) else None
     return provider.merged_firmware_file()
 
 
 def bundled_firmware_versions() -> dict[str, str | None]:
     """Map of every OTA-capable model_id -> its bundled firmware version."""
-    return {model: provider.bundled_firmware_version() for model, provider in _PROVIDERS.items()}
+    return {model: firmware_version_for(model) for model in _PROVIDERS}
 
 
 def known_models() -> tuple[str, ...]:
@@ -202,9 +171,12 @@ def app_image_from_file(model_id: str | None, path: Path) -> bytes | None:
     if model_id is None or model_id not in _PROVIDERS:
         return None
     provider = _PROVIDERS[model_id]
-    data = provider.app_image_from_file(path)
-    if data and _FIRMWARE_EXT[model_id] == "img" and not _img_bytes_ok(model_id, data):
-        logger.error("Refusing to serve %s as %s firmware: validation failed", path.name, model_id)
+    try:
+        data = provider.app_image_from_file(path)
+    except OSError:
+        return None
+    if data and model_id == "bigme_f7" and not _f7_image_ok(data):
+        logger.error("Refusing to serve %s as F7 firmware: validation failed", path.name)
         return None
     return data
 
@@ -219,15 +191,7 @@ def validate_firmware_content(model_id: str | None, path: Path) -> bool:
 
     Extension-agnostic on purpose so it can validate a ``*.tmp`` staging file
     before it is renamed into place."""
-    if model_id is None or model_id not in _FIRMWARE_EXT:
-        return False
-    ext = _FIRMWARE_EXT[model_id]
-    try:
-        if ext == "img":
-            return _img_bytes_ok(model_id, path.read_bytes())
-        return bool(app_image_from_file(model_id, path))
-    except OSError:
-        return False
+    return bool(app_image_from_file(model_id, path))
 
 
 def validate_firmware_file(model_id: str | None, path: Path) -> bool:

@@ -25,19 +25,12 @@ what has not been measured.
   boot ROM. A `55` hex sync returned `OK`. GetFlashId returned a 12-byte
   acknowledgement **then** `0b 40 17 00`. The flash is 8 MiB. Two complete
   independent reads matched byte for byte and by SHA-256.
-- Two long USB reads ended early. After one, the stock application answered
-  again without a manual restart. A long press also disconnected the CH340.
-  Neither a long press nor a USB replug followed by a short press has
-  demonstrated app-independent ROM entry on this unit.
-- With the same frame on Linux at 115200, 4,702,208 bytes across 76 reads
-  (including repeated ranges) matched the original backups. The ROM still
-  answered after 415 seconds. With a fresh stock boot, neither replug nor a
-  button-only off/on attempt on Linux produced a verified ROM handshake.
-  The stock app answered after both.
-- A further replug test began with a fresh stock 2.2.8 identity. Linux
-  observed the bridge disappear and reopen. During a 23-second sync
-  window with a short power press, the bridge returned no bytes; stock
-  answered afterward. This is not proof that ROM entry is impossible.
+- Two long USB reads ended early. On another run the ROM still answered
+  after 415 seconds. Neither a long press, a button-only restart nor
+  replugging and pressing power produced a verified ROM handshake without
+  application assistance. In one Linux test the bridge disappeared and
+  returned, but a 23-second sync window yielded no bytes. Stock answered
+  afterwards.
 - A ROM `sys_reboot` acknowledgement did **not** prove an application
   restart: ROM sync, JEDEC and a matching loader read still worked afterward.
   Disconnecting USB, holding power for nine seconds on battery, releasing,
@@ -80,10 +73,7 @@ shared Huessen packer. A correct byte count is not proof of glass orientation.
 
 ## Supervised trials
 
-One F13, originally on stock 2.2.8. Firmware went into inactive slot 1,
-preserving the loader and factory slot 0. Boot selection used the existing
-journal. The guarded installation also used the first two private sectors.
-The following are observations, not instructions to flash a second unit.
+The initial trials used slot 1, preserving the factory loader and slot 0.
 
 - **Serial 1.2.2:** the pre-XIP rescue request produced `hokku:rescue:ok`,
   ROM sync, the expected JEDEC ID and matching loader bytes. On a separate
@@ -117,23 +107,13 @@ The following are observations, not instructions to flash a second unit.
 
 ### Guarded installation
 
-The same unit ran the `-guarded` build from `3ae11f0` (1.2.5). A fresh
-console query confirmed slot 1 running, slot 0 VERIFIED, OTA off. Private
-provisioning read back the new record. A first pair failed authentication;
-a working pair was tested in RAM, saved and verified by reconnecting.
-
-With USB attached, an initial probe and two 45-second hibernations gave
-three HTTP 200 replies with the same 960,000-byte payload and CRC32
-`9d6cc0a0`. Both subsequent boots reported timer wake and a verified stock
-selector. The two check-ins were about 57 s apart, including startup and
-network association. No panel power was requested during these checks.
-
-The owner observed the installation refresh. For that request the server
-asked for 180 s; the firmware has a 300 s floor. After USB disconnection
-the server saw the next 1.2.5 request 348 s after the previous one and
-served the same card with the normal schedule. This verifies an unplugged
-wake and request, **not** a second visually observed refresh. The unchanged
-picture alone cannot prove that.
+On guarded 1.2.5 (`3ae11f0`), slot 1 ran with factory slot 0 VERIFIED and
+OTA disabled. Three panel-off probes across two 45 s hibernations received
+the same 960,000-byte image (CRC32 `9d6cc0a0`). Both timer wakes reported
+verified stock selection. With USB removed after a successful refresh, the
+next request arrived 348 s after the previous one. The server requested
+180 s; this profile has a 300 s floor. The same card was served twice, so
+the retained image does not establish a second display refresh.
 
 ### Production profile with factory fallback
 

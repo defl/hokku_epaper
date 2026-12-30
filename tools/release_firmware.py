@@ -137,7 +137,6 @@ def verify(directory: Path, *, historical: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("models", help="list accepted release models")
     artifact = commands.add_parser("artifact", help="validate a CI build and emit upload outputs")
     artifact.add_argument("model", choices=MODELS)
     install = commands.add_parser("stage", help="install Debian firmware")
@@ -146,11 +145,7 @@ def main() -> None:
     check.add_argument("directory", type=Path)
     check.add_argument("--historical", action="store_true", help="allow older non-F13 versions")
     args = parser.parse_args()
-    if args.command == "models":
-        for model in MODELS:
-            if releasable(model, version_for(model)):
-                print(model)
-    elif args.command == "artifact":
+    if args.command == "artifact":
         version = version_for(args.model)
         image = FIRMWARE / "release" / filename(args.model, version)
         check_identity(image, args.model, version)

@@ -1,30 +1,9 @@
-"""Bigme F13: verified stock backups and a restricted, slot-1-only installer.
+"""Bigme F13 bootstrap for the verified 8 MiB stock 2.2.8 layout.
 
-Stock 2.2.8 on the 8 MiB board is the only supported starting point. The
-factory loader and slot 0 are never written. Installing is split into separate
-operations; each one runs in its own BROM session, re-identifies the unit and
-asks for its own confirmation:
-
-``stage``
-    Write slot 1 only. Resumable across sessions and bounded by a time budget.
-    The sector holding the candidate's AWIH header is written last, and its
-    first 512 B last of all, so a partly written candidate is never loadable.
-``activate``
-    Re-verify the loader, all of slot 0 and the whole candidate, then point the
-    boot selection at slot 1. The only write that can start a Hokku image; it
-    needs the exact artifact SHA-256, recorded or declared proof that this unit
-    can be recovered without that image, and a separate gate for production.
-``rescue_selector``
-    Put the factory boot selection back from any state (torn, blank, slot 1),
-    after verifying the loader and slot 0. Writes nothing else.
-``restore``
-    Erase only the sectors this host recorded writing, and only while their
-    content can still be explained by that write.
-
-A journal next to the backup records every slot 1 sector before it is touched,
-so an interrupted session is resumed or undone without guessing. A command that
-fails or loses contact stops the operation at once: no write is repeated until a
-new session has read the affected sector back.
+This module writes only inactive slot 1, the selector and journalled private
+settings. Stage the header last and activate in a separate session. A lost
+reply leaves the affected sector unknown until a fresh read. Occupied-slot
+replacement and post-OTA recovery live in transition.py.
 """
 
 from __future__ import annotations

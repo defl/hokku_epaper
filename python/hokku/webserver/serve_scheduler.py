@@ -591,10 +591,8 @@ class ServeScheduler:
     ) -> None:
         """Set/clear the 'update firmware on next refresh' flag.
 
-        ``reflash=True`` marks a same-version re-flash (device already on the
-        target version) — signalled one-shot, since success can't be confirmed
-        by a version change. Otherwise it's an upgrade: signalled repeatedly
-        until the device reports the target version, capped by ota_signal_for.
+        Same-version reflashes and all F13 updates are one-shot. Other
+        upgrades retry until confirmed or capped by ota_signal_for.
         """
         logger.info("OTA pending for %r -> %s (reflash=%s)", name, enabled, reflash)
         with self._lock:

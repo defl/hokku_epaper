@@ -149,6 +149,8 @@ def test_bytes_are_revalidated_when_served(tmp_path):
     assert firmware_registry.app_image_from_file(MODEL, p) is None
     p.write_bytes(f13_image())
     assert firmware_registry.app_image_from_file(MODEL, p) == f13_image()
+    p.unlink()
+    assert firmware_registry.app_image_from_file(MODEL, p) is None
 
 
 def _client(app_config, tmp_path: Path):
