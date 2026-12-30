@@ -11,6 +11,11 @@ what has not been measured.
 
 ## USB and storage
 
+- The [F13 quick-start guide](https://fccid.io/2A8EMF13/User-Manual/User-Manual-9671623),
+  “Product Appearance description”, marks both small openings (②) as
+  microphones. The one next to the TF card slot is not a reset button.
+  Do not insert a tool into either opening.
+
 - CH340 `1a86:7523`, 115200 8N1. The F7 uses the same bridge. The stock
   application answered the `AC 5A` identity request (command `23` hex,
   payload `SN`), and reported battery millivolts in response to `25` hex,
@@ -29,6 +34,16 @@ what has not been measured.
   answered after 415 seconds. With a fresh stock boot, neither replug nor a
   button-only off/on attempt on Linux produced a verified ROM handshake.
   The stock app answered after both.
+- A further replug test began with a fresh stock 2.2.8 identity. Linux
+  observed the bridge disappear and reopen. During a 23-second sync
+  window with a short power press, the bridge returned no bytes; stock
+  answered afterward. This is not proof that ROM entry is impossible.
+- A ROM `sys_reboot` acknowledgement did **not** prove an application
+  restart: ROM sync, JEDEC and a matching loader read still worked afterward.
+  Disconnecting USB, holding power for nine seconds on battery, releasing,
+  waiting twelve seconds and reconnecting brought up the already selected
+  guarded 1.2.5 console with factory slot 0 verified again. This is an
+  observed exit from download mode, not an independent way in.
 - The removable 16 GB FAT32 card is separate from the boot flash. The frame
   started with a copy of the card. Neither the host flasher nor the Hokku
   application needs to modify the card.
