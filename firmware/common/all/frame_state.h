@@ -33,6 +33,7 @@ typedef struct {
     bool        ota_blocked;      /* no safe update target */
     bool        ota_trial;        /* first poll is not proof of a successful update */
     bool        ota_oem;          /* updating would replace the onboard factory copy */
+    unsigned    running_slot;     /* 1 + physical slot; zero when not reported */
 } frame_state_t;
 
 /* A battery reading outside this range is a failed or floating ADC read, not a

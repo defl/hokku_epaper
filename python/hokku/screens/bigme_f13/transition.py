@@ -20,6 +20,7 @@ from hokku.screens.bigme_f13 import bootstrap as b
 APP_SIZE = b.MAX_IMAGE - b.BL_SIZE
 PRIOR = "f13-prior.img"
 REPAIR_SNAPSHOT = "f13-inactive.bin"
+REFRESH_SOURCE = "f13-refresh-source.img"
 
 
 def _write_sector(
@@ -159,12 +160,54 @@ def _complete_stage(folder: Path, image: bytes, digest: str, *, guarded: bool = 
     return stage
 
 
-def _confirmation(device: XR872Flasher) -> tuple[int, int]:
-    record = b._runtime_record(b._read(device, b.STORE + b.SEC, 2 * b.SEC))
+def _confirmed_slots(runtime: bytes) -> tuple[int, int]:
+    record = b._runtime_record(runtime)
     pending, confirmed = record[52] - 1, record[53] - 1
     if confirmed not in SLOT_APP or pending == confirmed:
         raise ValueError("Missing verified production confirmation or confirmed image is pending")
     return confirmed, pending
+
+
+def _confirmation(device: XR872Flasher) -> tuple[int, int]:
+    return _confirmed_slots(b._read(device, b.STORE + b.SEC, 2 * b.SEC))
+
+
+def _production_history(folder: Path, state: dict, prior: bytes, store: bytes) -> tuple[int, int]:
+    """Require a complete, activated production predecessor, not just a plausible app."""
+    stage = state["stage"]
+    b.validate_image(prior)
+    count = (len(prior) - b.BL_SIZE + b.SEC - 1) // b.SEC
+    if (
+        not state["production"]
+        or state.get("paired")
+        or state.get("refresh")
+        or stage["trial"]
+        or stage.get("guarded")
+        or state.get("activated") != stage["image"]
+        or stage["image"] != hashlib.sha256(prior).hexdigest()
+        or stage["sectors"] != count
+        or stage["done"] != list(range(count))
+    ):
+        raise ValueError("Missing complete activated production installation journal")
+    original = None
+    if state.get("promoted"):
+        original = b._guarded_snapshot(folder, state)
+        backup = state["guarded_backup"]
+        guarded = (folder / b.GUARDED_IMAGE).read_bytes()
+        b.require_artifact(guarded, backup["image"])
+        if b._image_mode(guarded) != "guarded" or backup["production"] != stage["image"]:
+            raise ValueError("Mismatched guarded promotion history")
+    elif state.get("guarded_backup"):
+        raise ValueError("Unfinished guarded promotion")
+    b._check_production_store(store, state, original)
+    return _confirmed_slots(store[b.SEC : 3 * b.SEC])
+
+
+def _mark_paired(state: dict) -> bool:
+    """Guarded return is permanently unavailable once the factory app is replaced."""
+    state["paired"] = True
+    state.pop("repair", None)
+    return bool(state.pop("guarded_backup", None))
 
 
 def _check_slot_one(
@@ -252,6 +295,68 @@ def _read_slot(device: XR872Flasher, base: int) -> bytes:
     )
 
 
+def adopt_ota(
+    device: XR872Flasher,
+    folder: Path,
+    stock: bytes,
+    image: bytes,
+    sha256: str,
+    *,
+    confirm: b.Confirm,
+    recovery: str,
+    dry_run: bool = False,
+    report: b.Report = print,
+) -> bool:
+    """Reconcile an offline journal with wireless A/B. Never write the device."""
+    digest = b.require_artifact(image, sha256)
+    b.validate_image(image)
+    if b.load_backup(folder) != stock:
+        raise ValueError("Backup mismatch")
+    state = b.load_state(folder, stock)
+    b._require_bootstrap(state)
+    if not b._may_have_ota(state):
+        raise ValueError("Expected an activated production slot 1 journal before wireless pairing")
+    proof = None if dry_run else b.recovery_proof(state, recovery)
+    selector = b._identify_owner(device, stock, report)
+    active = b._selector(selector)
+    store = b._read(device, b.STORE, b.STORE_END - b.STORE)
+    prior = b._staged_image(folder, state["stage"])
+    confirmed, pending = _production_history(folder, state, prior, store)
+    if confirmed != active:
+        raise ValueError("Selected slot is not the confirmed production source")
+    candidate = b._chain(image).ljust(APP_SIZE, b"\xff")
+    b._compare(device, SLOT_APP[active], candidate, "Confirmed OTA source", report)
+    peer = _read_slot(device, SLOT_APP[1 - active])
+    if pending == 1 - active:
+        report(f"Slot {pending} is quarantined; use repair-slot from confirmed slot {active}.")
+    else:
+        _production_image(stock, peer)
+        report(f"Slot {1 - active} is a valid production peer, not proof it has booted.")
+    report(
+        f"Adopt wireless A/B from confirmed slot {active}, SHA-256 {digest}. "
+        "Journal only; factory reconstruction required for stock return. "
+        "This retires any guarded return snapshots."
+    )
+    if proof is None:
+        report("Dry run: no journal or flash writes made.")
+        return False
+    if not confirm(proof) or not confirm("adopt-ota"):
+        return False
+    b._recheck_owner(device, stock, selector, report)
+    b._compare(device, b.STORE, store, "Private settings", report)
+    b._compare(device, SLOT_APP[active], candidate, "Confirmed OTA source", report)
+    b._compare(device, SLOT_APP[1 - active], peer, "OTA peer", report)
+    # Preserve the original tested slot 1 digest. A valid peer alone must
+    # never become a tested fallback for select-one or restore-factory.
+    state["selector"] = f"slot{active}"
+    discard = _mark_paired(state)
+    b._save_state(folder, state)
+    if discard:
+        b._discard_snapshots(folder)
+    report("Wireless A/B recorded; no flash writes made.")
+    return True
+
+
 def replace_inactive(
     device: XR872Flasher,
     folder: Path,
@@ -274,7 +379,13 @@ def replace_inactive(
     Its snapshot authorizes exact sector progress, never a boot or a rollback.
     """
     deadline = clock() + budget
-    if operation not in ("promote", "pair-slots", "repair-slot", "restore-factory"):
+    if operation not in (
+        "promote",
+        "refresh-production",
+        "pair-slots",
+        "repair-slot",
+        "restore-factory",
+    ):
         raise ValueError("Unknown transition")
     digest = b.require_artifact(image, sha256)
     b.validate_image(image)
@@ -313,6 +424,22 @@ def replace_inactive(
             if backup["image"] != stage["image"] or backup["production"] != digest:
                 raise ValueError("Mismatched guarded promotion snapshot")
             b.require_artifact((folder / b.PRODUCTION_IMAGE).read_bytes(), digest)
+    elif operation == "refresh-production":
+        if active != 0 or (tx and tx.get("source") != 0):
+            raise ValueError("Refresh requires verified stock slot 0 selected")
+        b._compare(device, b.BL_SIZE, original, "Selected stock fallback", report)
+        predecessor = (folder / (REFRESH_SOURCE if tx else b.STAGED_NAME)).read_bytes()
+        store = b._read(device, b.STORE, b.STORE_END - b.STORE)
+        if _production_history(folder, state, predecessor, store) != (1, -1):
+            raise ValueError("Refresh requires confirmed slot 1 with no pending update")
+        before, after = b._chain(predecessor).ljust(APP_SIZE, b"\xff"), candidate
+        if before == after:
+            raise ValueError("Refresh requires a different production application")
+        if tx and (
+            tx.get("prior") != stage["image"]
+            or tx.get("store") != hashlib.sha256(store).hexdigest()
+        ):
+            raise ValueError("Production source or settings changed during refresh")
     else:
         if stage["trial"]:
             raise ValueError("A/B requires a production image")
@@ -363,6 +490,11 @@ def replace_inactive(
     steps = _steps(before, after)
     live = before if operation == "repair-slot" and not tx else _read_slot(device, base)
     _check_progress(progress, steps, before, after, live)
+    if operation == "refresh-production" and state.get("promoted"):
+        # The snapshot rename can survive a crash just before the journal commit.
+        snapshot = (folder / b.PRODUCTION_IMAGE).read_bytes()
+        if snapshot != predecessor and not (tx and tx["next"] == len(steps) and snapshot == image):
+            raise ValueError("Production snapshot differs from the guarded promotion")
     report(
         f"{operation}: {max(0, len(steps) - 1)} sectors in {base:#x}..{base + APP_SIZE:#x} "
         f"(end exclusive); selector unchanged (slot {active}). SHA-256 {digest}"
@@ -379,6 +511,7 @@ def replace_inactive(
         {
             "pair-slots": "replace-factory-slot0",
             "promote": "replace-guarded-slot1",
+            "refresh-production": "replace-production-slot1",
             "repair-slot": f"replace-inactive-slot{1 - active}",
             "restore-factory": "reconstruct-factory-slot0",
         }[operation]
@@ -389,10 +522,10 @@ def replace_inactive(
     if clock() >= deadline:
         report("Time budget used; start a new session")
         return False
-    if operation == "promote":
+    if operation in ("promote", "refresh-production"):
         b._recheck_owner(device, stock, selector, report)
         if b._read(device, b.STORE, len(store)) != store:
-            raise ValueError("Guarded settings changed before promotion")
+            raise ValueError("Private settings changed before slot replacement")
     if not tx:
         if operation == "promote":
             _save_snapshot(folder / b.GUARDED_IMAGE, predecessor)
@@ -404,6 +537,9 @@ def replace_inactive(
                 "store": hashlib.sha256(store).hexdigest(),
                 "production": digest,
             }
+        elif operation == "refresh-production":
+            _save_snapshot(folder / REFRESH_SOURCE, predecessor)
+            progress.update(prior=stage["image"], store=hashlib.sha256(store).hexdigest())
         elif operation == "repair-slot":
             b._write_private(folder / REPAIR_SNAPSHOT, before)
             progress["prior"] = hashlib.sha256(before).hexdigest()
@@ -416,6 +552,12 @@ def replace_inactive(
         device, folder, state, selector, base, steps, live, after, report, deadline, clock
     ):
         return False
+    if operation == "refresh-production":
+        b._compare(device, b.STORE, store, "Private settings", report)
+        state["refresh"] = {key: progress[key] for key in ("prior", "digest", "store")}
+        if state.get("promoted"):
+            b._write_private(folder / b.PRODUCTION_IMAGE, image)
+            state["guarded_backup"]["production"] = digest
     if operation != "pair-slots":
         state["stage"] = _complete_stage(folder, image, digest)
     state["selector"] = f"slot{active}"
@@ -423,12 +565,10 @@ def replace_inactive(
     if operation == "promote":
         state["promoted"] = True
     elif operation == "pair-slots":
-        state["paired"] = True
-        discard = bool(state.pop("guarded_backup", None))
-        state.pop("repair", None)
+        discard = _mark_paired(state)
     elif operation == "repair-slot":
         state["repair"] = {"source": active, "digest": digest}
-    else:
+    elif operation == "restore-factory":
         state["paired"] = False
         state.pop("repair", None)
     state.pop("transition")
@@ -437,6 +577,9 @@ def replace_inactive(
         b._discard_snapshots(folder)
     if operation == "repair-slot":
         (folder / REPAIR_SNAPSHOT).unlink(missing_ok=True)
+    if operation == "refresh-production":
+        (folder / REFRESH_SOURCE).unlink(missing_ok=True)
+        report("Production refreshed; cold boot stock and activate separately.")
     report("Complete. All changed sectors verified; selector unchanged.")
     return True
 
@@ -517,7 +660,9 @@ def demote(
         elif app != candidate:
             raise ValueError("Inactive slot is not the exact promoted image")
         if store != original:
-            if not state.get("promoted") or state.get("activated") != prod_digest:
+            if state.get("refresh"):
+                b._check_refresh(state, prod_digest, store)
+            elif not state.get("promoted") or state.get("activated") != prod_digest:
                 raise ValueError("Guarded settings changed without production activation")
             b._check_production_store(store, state, original, reverting=True)
         before = live
@@ -564,7 +709,7 @@ def demote(
     state["stage"] = _complete_stage(folder, image, digest, guarded=True)
     state["activated"] = digest
     state["selector"] = "slot0"
-    for key in ("transition", "promoted", "guarded_backup", "guard_id"):
+    for key in ("transition", "promoted", "guarded_backup", "guard_id", "refresh"):
         state.pop(key, None)
     b._save_state(folder, state)
     b._discard_snapshots(folder)
@@ -574,16 +719,22 @@ def demote(
 
 
 def _read_production(device: XR872Flasher, stock: bytes, base: int) -> bytes:
+    return _production_image(stock, _read_slot(device, base))
+
+
+def _production_image(stock: bytes, slot: bytes) -> bytes:
     """Reconstitute a canonical OTA image using only the supplied factory loader."""
-    data = stock[: b.BL_SIZE] + _read_slot(device, base)
+    data = stock[: b.BL_SIZE] + slot
     offset = b.BL_SIZE
     for _ in range(2 + len(b.WLAN)):
         if not b.BL_SIZE <= offset <= b.MAX_IMAGE - 64:
             raise ValueError("Not an F13 production chain")
         size, nxt = struct.unpack_from("<I16xI", data, offset + 12)
         if nxt == b.END:
-            image = bytes(data[: offset + 64 + size])
+            image = data[: offset + 64 + size]
             b.validate_image(image)
+            if data.count(b"\xff", len(image)) != len(data) - len(image):
+                raise ValueError("Unexpected content after the production chain")
             return image
         offset = nxt
     raise ValueError("Missing F13 end of chain")

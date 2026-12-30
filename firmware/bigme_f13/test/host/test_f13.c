@@ -945,7 +945,8 @@ static void test_first_ota(void)
     char fs[384];
     factory_offer(NULL);
     build_frame_state(fs, sizeof(fs));
-    CHECK(strstr(fs, "\"ota\":1,\"ota_oem\":1"), "warn the operator before first OTA");
+    CHECK(strstr(fs, "\"ota\":1,\"ota_oem\":1,\"ota_slot\":1"),
+          "warn before first OTA and identify the retained rollback slot");
     hokku_ota_manual();
     run_fetch();
     CHECK(!_mock_ota_get_image_called && _mock_image_cfg.seq == 1 && factory_slot,
@@ -977,6 +978,9 @@ static void test_first_ota(void)
           "first wireless update selects slot 0 with slot 1 still confirmed");
     carry_state_to_next_boot();
     boot(0);
+    build_frame_state(fs, sizeof(fs));
+    CHECK(strstr(fs, "\"ota_trial\":1,\"ota_slot\":0") && !strstr(fs, "ota_oem"),
+          "trial reports the running application, not the rollback selector");
     mock_server_reply(500, NULL, 0);
     CHECK(run_fetch() == REBOOTED && _mock_image_cfg.seq == 1,
           "failed first OTA returns to the previous Hokku slot");

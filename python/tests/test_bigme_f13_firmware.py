@@ -168,6 +168,31 @@ def test_ota_endpoint_serves_only_validated_f13(app_config, tmp_path, bundled_di
     (dev / "hokku-bigme_f13-1.0.0.img").write_bytes(f13_image(b"ota"))
     r = client.get("/hokku/firmware.bin", headers={"X-Screen-Model": MODEL})
     assert r.status_code == 200 and r.data == f13_image(b"ota")
+    assert r.headers["X-Firmware-Version"] == "1.0.0"
+
+
+def test_download_version_matches_bytes_across_pin_change(
+    app_config, tmp_path, bundled_dirs, monkeypatch
+):
+    store = FirmwareStore(tmp_path / "fw")
+    for version in ("1.2.8", "1.2.9"):
+        store.add_download(
+            MODEL, version, f13_image(version.encode()), channel=CHANNEL_STABLE, tag="v1"
+        )
+    store.set_pin(MODEL, "1.2.8")
+    client = _client(app_config, tmp_path)
+    read_image = firmware_registry.app_image_from_file
+
+    def change_selection(model, path):
+        store.set_pin(MODEL, "1.2.9")
+        return read_image(model, path)
+
+    monkeypatch.setattr(firmware_registry, "app_image_from_file", change_selection)
+    for version in ("1.2.8", "1.2.9"):
+        r = client.get("/hokku/firmware.bin?model=bigme_f13")
+        assert r.headers["X-Firmware-Version"] == version
+        assert r.data == f13_image(version.encode())
+        assert "X-Replace-Factory" not in r.headers
 
 
 def test_select_refuses_a_version_that_is_not_valid_f13(app_config, tmp_path, bundled_dirs):

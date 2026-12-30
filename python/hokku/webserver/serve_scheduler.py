@@ -27,6 +27,7 @@ from hokku.webserver.screen_headers import (
     advertises_ota,
     battery_percent,
     parse_battery_header,
+    reports_f13_oem,
     reports_f13_trial,
 )
 
@@ -112,6 +113,10 @@ class ScreenTelemetryEntry:
         return advertises_ota(self.frame_state, self.screen_model)
 
     @property
+    def ota_oem(self) -> bool:
+        return self.renamable and reports_f13_oem(self.frame_state, self.screen_model)
+
+    @property
     def renamable(self) -> bool:
         return self.mac is not None and self.mac_reported
 
@@ -174,6 +179,9 @@ class ServeScheduler:
         # Only a request made for an identified, A/B-capable F13 gets a
         # target. Never manufacture one from a trial poll or a name-only flag.
         self._f13_targets: dict[str, str] = {}
+        # Consent is only valid for the pending target on this physical frame.
+        # Never reconstruct it from the device's capability or a legacy queue.
+        self._f13_factory: dict[str, dict[str, str]] = {}
         self._f13_trials: set[str] = set()
         self._last_served: tuple[str, float] | None = None
         self._next_for: dict[Orientation, str | None] = dict.fromkeys(Orientation, None)
@@ -578,6 +586,7 @@ class ServeScheduler:
         reflash: bool = False,
         *,
         f13_target: str | None = None,
+        replace_factory_mac: str | None = None,
     ) -> None:
         """Set/clear the 'update firmware on next refresh' flag.
 
@@ -590,6 +599,8 @@ class ServeScheduler:
         with self._lock:
             if enabled:
                 sid = self._resolve_sid_locked(name, None)
+                if replace_factory_mac is not None and not f13_target:
+                    raise ValueError("Factory replacement requires an F13 target")
                 if f13_target:
                     if sid is None:
                         raise ValueError("F13 is no longer registered under this name")
@@ -598,11 +609,19 @@ class ServeScheduler:
                         raise ValueError("F13 is not advertising OTA support")
                     if sid in self._f13_trials:
                         raise ValueError("F13 is awaiting boot confirmation")
+                    if entry.ota_oem and replace_factory_mac is None:
+                        raise ValueError("Set replace_factory to true to replace the factory app")
+                    if replace_factory_mac is not None and (
+                        not entry.ota_oem or entry.mac != replace_factory_mac
+                    ):
+                        raise ValueError("Factory replacement does not match this F13")
                 if sid is None:
                     sid = self._resolve_or_create_sid_locked(name, None)
                 self._clear_ota_pending_locked(sid)
                 if f13_target:
                     self._f13_targets[sid] = f13_target
+                    if replace_factory_mac is not None:
+                        self._f13_factory[sid] = {"mac": replace_factory_mac, "target": f13_target}
                 self._ota_pending.add(sid)
                 if reflash:
                     self._ota_reflash.add(sid)
@@ -611,7 +630,13 @@ class ServeScheduler:
                 sid = self._resolve_sid_locked(name, None)
                 if sid is not None:
                     self._clear_ota_pending_locked(sid)
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                # A failed scheduling request must not leave live consent.
+                if sid is not None and sid in self._f13_factory:
+                    self._clear_ota_pending_locked(sid)
+                raise
 
     def is_ota_pending(self, name: str) -> bool:
         """Whether the screen is flagged to update on its next refresh (no consume)."""
@@ -643,7 +668,7 @@ class ServeScheduler:
                 self._clear_ota_pending_locked(sid)
                 return
             if sid in self._f13_trials:
-                if reported and reported != target:
+                if reported and (reported != target or entry.ota_oem):
                     self._fail_ota_locked(sid, f"OTA rollback from {target} to {reported}")
                     return
                 if not reported or not entry.ota_capable:
@@ -654,10 +679,24 @@ class ServeScheduler:
                     and reported == target
                     and reports_f13_trial(entry.frame_state)
                 ):
+                    self._f13_factory.pop(sid, None)
                     self._f13_trials.add(sid)
                 else:
                     # Conversion/guarded firmware is not a trial receipt.
                     self._clear_ota_pending_locked(sid)
+                return
+            elif entry.ota_oem != (sid in self._f13_factory):
+                # A paired update can never become a factory replacement.
+                # After a first OTA we can also see the confirmed pair directly
+                # if the trial receipt was lost.
+                if entry.ota_oem or reported != target or not self._ota_attempts.get(sid):
+                    self._fail_ota_locked(sid, "F13 factory slot changed; schedule a new update")
+                    return
+            elif entry.ota_oem and selected != target:
+                self._fail_ota_locked(sid, f"Firmware selection changed during OTA to {target}")
+                return
+            elif entry.ota_oem and reported == target and self._ota_attempts.get(sid):
+                self._fail_ota_locked(sid, "F13 still reports the factory app after the update")
                 return
             elif sid in self._ota_reflash and reported and reported != target:
                 self._fail_ota_locked(sid, f"Expected {target} for reflash but found {reported}")
@@ -691,7 +730,14 @@ class ServeScheduler:
             self._screens[sid] = replace(entry, ota_error=None, ota_error_at=None)
 
     def ota_signal_for(
-        self, sid: str, model: str, mac: str | None, version: str, max_attempts: int
+        self,
+        sid: str,
+        model: str,
+        mac: str | None,
+        version: str,
+        max_attempts: int,
+        *,
+        replace_factory: bool = False,
     ) -> bool:
         """Consume one signal for a successful image poll, never a KEEP.
 
@@ -703,6 +749,10 @@ class ServeScheduler:
                 return False
             entry = self._screens[sid]
             if entry.screen_model != model or not entry.ota_capable:
+                return False
+            # Match both the poll being answered and the latest telemetry:
+            # another check-in may have arrived while serving the image.
+            if replace_factory != entry.ota_oem or replace_factory != (sid in self._f13_factory):
                 return False
             if model == "bigme_f13" and (
                 not mac or mac != entry.mac or version != self._f13_targets.get(sid)
@@ -747,6 +797,7 @@ class ServeScheduler:
         self._ota_reflash.discard(sid)
         self._ota_attempts.pop(sid, None)
         self._f13_targets.pop(sid, None)
+        self._f13_factory.pop(sid, None)
         self._f13_trials.discard(sid)
 
     def get_screen_firmware_version(self, name: str) -> str | None:
@@ -990,6 +1041,17 @@ class ServeScheduler:
             ):
                 self._f13_targets[sid] = target
         self._f13_trials = self._f13_targets.keys() & data.get("f13_ota_trials", [])
+        factory = data.get("f13_ota_factory")
+        if isinstance(factory, dict):
+            for sid, consent in factory.items():
+                target = self._f13_targets.get(sid)
+                if not target or sid in self._f13_trials:
+                    continue
+                entry = self._screens[sid]
+                if entry.ota_oem and consent == {"mac": entry.mac, "target": target}:
+                    self._f13_factory[sid] = consent
+                else:
+                    self._clear_ota_pending_locked(sid)
         self._rebuild_indexes_locked()
 
     def _load_screens_legacy(self, data: dict) -> None:
@@ -1045,6 +1107,7 @@ class ServeScheduler:
             "ota_reflash": sorted(self._ota_reflash),
             "ota_attempts": dict(self._ota_attempts),
             "f13_ota_targets": self._f13_targets,
+            "f13_ota_factory": self._f13_factory,
             "f13_ota_trials": sorted(self._f13_trials),
         }
         self._atomic_write_json(payload)

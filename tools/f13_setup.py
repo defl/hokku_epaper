@@ -19,8 +19,11 @@ from hokku.common.xr872.identity import MODEL_BIGME_F13, identify_stock
 from hokku.screens.bigme_f13 import bootstrap, link, transition
 
 CH340 = (0x1A86, 0x7523)
+STOCK_TRANSITIONS = ("promote", "refresh-production", "demote")
 TRANSITIONS = (
     "promote",
+    "refresh-production",
+    "adopt-ota",
     "pair-slots",
     "repair-slot",
     "restore-factory",
@@ -45,14 +48,17 @@ every region first and are dry runs until --write.
 
   link-check --fast two complete reads, repeat from a second fresh stock boot
   promote           replace a journalled guarded image with production (stock selected)
+  refresh-production replace confirmed production in slot 1 (stock selected); activate next
   demote            restore the prior guarded image and settings (stock selected)
-  pair-slots        replace the factory app with the confirmed slot 1 build; enables OTA
+  adopt-ota         record wireless A/B after OTA; pin selected confirmed build (host only)
+  pair-slots        optionally clone confirmed slot 1 over the factory app via USB
   repair-slot       clone confirmed selected production into its paired peer, header last
   restore-factory   reconstruct the factory app with verified production slot 1 selected
   select-zero       recover a paired selector onto confirmed slot 0
   select-one        recover onto confirmed or tested slot 1 before restoring factory slot 0
   Transitions need --image and --sha256. Occupied-slot writes require recovery proof.
-  promote, demote and persistent activation also require --fast and two link checks.
+  promote, refresh-production, demote and persistent activation require fresh stock
+  sessions, --fast and two link checks. adopt-ota --write changes only host files.
   Re-run the same command if a time budget stops the operation.
 
 Recovery:
@@ -156,7 +162,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--budget",
         type=float,
         default=None,
-        help="operation budget in seconds (default: 180 for promote/demote, otherwise 90); independent of the hard session cutoff",
+        help="operation budget in seconds (default: 180 for promote/refresh-production/demote, "
+        "otherwise 90); independent of the hard session cutoff",
     )
     ap.add_argument(
         "--recovery",
@@ -182,7 +189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if op == "link-check" and (not args.fast or args.entry != "stock"):
         ap.error("link-check requires --fast and a fresh --entry stock session")
     if args.budget is None:
-        args.budget = 180 if op in ("promote", "demote") else bootstrap.DEFAULT_BUDGET
+        args.budget = 180 if op in STOCK_TRANSITIONS else bootstrap.DEFAULT_BUDGET
     if op in ("stage", "activate", "demote", *TRANSITIONS) and (
         args.image is None or not args.sha256
     ):
@@ -233,11 +240,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if op == "inspect":
             bootstrap.inspect(args.backup, stock, image if args.image else None, args.sha256)
             return 0
-        protected = op in ("promote", "demote")
+        protected = op in STOCK_TRANSITIONS
         if op in ("stage", "activate"):
             mode = bootstrap._image_mode(image)
             protected = op == "activate" and mode != "trial"
-        if op == "promote":
+        if op in ("promote", "refresh-production", "adopt-ota"):
             bootstrap.validate_image(image)
         if op == "demote" and bootstrap._image_mode(image) != "guarded":
             raise ValueError("Demotion requires the exact previous guarded image")
@@ -279,7 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if protected:
                 link.check_protected(f, stock)
-            if op == "status" or args.write:
+            # Adoption must not change even the host journal before consent.
+            if op == "status" or (args.write and op != "adopt-ota"):
                 if args.entry == "catch" and reenumerated:
                     bootstrap.record_entry(f, args.backup, stock, "catch")
                 elif args.entry == "catch":
@@ -306,6 +314,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.sha256,
                     recovery=args.recovery,
                     production_from_stock=args.production_from_stock,
+                    dry_run=not args.write,
+                    confirm=confirm,
+                )
+            elif op == "adopt-ota":
+                transition.adopt_ota(
+                    f,
+                    args.backup,
+                    stock,
+                    image,
+                    args.sha256,
+                    recovery=args.recovery,
                     dry_run=not args.write,
                     confirm=confirm,
                 )
@@ -344,7 +363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     image,
                     args.sha256,
                     operation=op,
-                    reserve=reserve if op == "promote" else None,
+                    reserve=reserve if protected else None,
                     recovery=args.recovery,
                     dry_run=not args.write,
                     confirm=confirm,

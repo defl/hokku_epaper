@@ -128,8 +128,26 @@ def advertises_ota(frame_state: dict | None, model: str | None = None) -> bool:
     if not frame_state or frame_state.get("ota") != 1:
         return False
     if model == "bigme_f13":
-        return type(frame_state["ota"]) is int and "ota_trial" not in frame_state
+        # A paired frame omits ota_oem. Don't interpret a malformed marker
+        # as either permission to replace stock or a normal paired update.
+        return (
+            type(frame_state["ota"]) is int
+            and "ota_trial" not in frame_state
+            and (
+                "ota_oem" not in frame_state
+                or (type(frame_state["ota_oem"]) is int and frame_state["ota_oem"] == 1)
+            )
+        )
     return True
+
+
+def reports_f13_oem(frame_state: dict | None, model: str | None) -> bool:
+    return (
+        model == "bigme_f13"
+        and frame_state is not None
+        and "ota_oem" in frame_state
+        and advertises_ota(frame_state, model)
+    )
 
 
 def reports_f13_trial(frame_state: dict | None) -> bool:
@@ -140,6 +158,7 @@ def reports_f13_trial(frame_state: dict | None) -> bool:
         and frame_state["ota"] == 0
         and type(frame_state.get("ota_trial")) is int
         and frame_state["ota_trial"] == 1
+        and "ota_oem" not in frame_state
     )
 
 

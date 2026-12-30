@@ -496,11 +496,22 @@ def _identify(device: XR872Flasher, stock: bytes, report: Report) -> bytes:
     return _read(device, OTA_ADDR, OTA_SIZE)
 
 
+def _may_have_ota(state: dict) -> bool:
+    stage = state["stage"]
+    return bool(
+        state["production"]
+        and stage
+        and not stage["trial"]
+        and state.get("activated") == stage["image"]
+        and state["selector"] == "slot1"
+    )
+
+
 def _identify_session(device: XR872Flasher, stock: bytes, state: dict, report: Report) -> bytes:
-    """Identify a paired unit even mid-repair, with no assumption about either app or selector."""
-    if not (state.get("paired") or state.get("transition")):
-        return _identify(device, stock, report)
-    return _identify_owner(device, stock, report)
+    """A wireless update can change either app without updating the host journal."""
+    if state.get("paired") or state.get("transition") or _may_have_ota(state):
+        return _identify_owner(device, stock, report)
+    return _identify(device, stock, report)
 
 
 def _identify_owner(device: XR872Flasher, stock: bytes, report: Report) -> bytes:
@@ -808,6 +819,19 @@ def _check_production_store(
             raise ValueError("Invalid production config")
 
 
+def _check_refresh(state: dict, digest: str, store: bytes) -> None:
+    """A refresh inherits the previous activation's settings, not its activation."""
+    refresh = state["refresh"]
+    if (
+        not state["production"]
+        or not state.get("activated")
+        or refresh.get("prior") != state["activated"]
+        or refresh.get("digest") != digest
+        or refresh.get("store") != hashlib.sha256(store).hexdigest()
+    ):
+        raise ValueError("Production history or private settings changed since refresh")
+
+
 def _require_bootstrap(state: dict) -> None:
     if state.get("transition") or state.get("paired"):
         raise ValueError("Finish the slot transition or reconstruct factory slot 0 first")
@@ -829,13 +853,16 @@ def status(device: XR872Flasher, folder: Path, stock: bytes, report: Report = pr
     state = load_state(folder, stock)
     kind = selector_kind(_identify_session(device, stock, state, report), stock)
     paired = state.get("paired") or state.get("transition")
-    if paired:
+    check_ota = paired or _may_have_ota(state)
+    if check_ota:
         head0 = _read(device, BL_SIZE, SEC)
         what = "blank" if head0 == BLANK else "occupied (image not verified)"
         report(f"Loader and factory identity match. Slot 0 first sector: {what}")
+        if not paired and head0 != stock[BL_SIZE : BL_SIZE + SEC]:
+            report("Slot 0 header differs from stock. After wireless update, run adopt-ota.")
     else:
         report("Flash part, loader and slot 0 header match the backup")
-    label = SELECTOR_TEXT["slot0" if paired and kind == "factory" else kind]
+    label = SELECTOR_TEXT["slot0" if check_ota and kind == "factory" else kind]
     report(f"Boot selection {OTA_SIZE} B at {OTA_ADDR:#x}: {label}")
     head = _read(device, SLOT1_APP, SEC)
     stage = state["stage"]
@@ -854,7 +881,7 @@ def status(device: XR872Flasher, folder: Path, stock: bytes, report: Report = pr
     store = _read(device, STORE, STORE_END - STORE)
     used = sum(store[i : i + SEC] != BLANK for i in range(0, len(store), SEC))
     report(f"Private store {STORE_END - STORE} B at {STORE:#x}: {used} sector(s) in use")
-    if paired:
+    if check_ota:
         try:
             record = _runtime_record(store[SEC : 3 * SEC])
         except ValueError as exc:
@@ -886,6 +913,8 @@ def _report_journal(state: dict, report: Report) -> None:
         report(f"Interrupted {operation}; resume the pinned operation{alternative}")
     elif state.get("paired"):
         report("A/B enabled: reconstruct factory slot 0 before attempting a stock return")
+    elif state.get("refresh"):
+        report("Refreshed production staged; activate separately from stock.")
     if state["selector"] in ("writing-slot0", "writing-slot1", "writing-factory"):
         report("Journal: a boot-selection write was interrupted; check the live state with status")
 
@@ -1081,6 +1110,10 @@ def activate(
             _validate_guarded_store(store)
             prompt = "reactivate-guarded"
             report("Guarded DAILY intact. Cold boot to idle; repeat wakecheck and install.")
+        elif mode == "production" and state.get("refresh"):
+            _check_refresh(state, digest, store)
+            original = _guarded_snapshot(folder, state) if state.get("promoted") else None
+            _check_production_store(store, state, original)
         elif mode == "production" and state["production"] and state.get("activated") == digest:
             original = _guarded_snapshot(folder, state) if state.get("guarded_backup") else None
             _check_production_store(store, state, original)
@@ -1113,6 +1146,7 @@ def activate(
     state["production"] = state["production"] or persistent
     if persistent:
         state["activated"] = digest
+        state.pop("refresh", None)
     _save_state(folder, state)
     _replace_sector(device, OTA_ADDR, build_fdcm(1).ljust(OTA_SIZE, b"\xff"))
     state["selector"] = "slot1"
@@ -1247,6 +1281,7 @@ def _finish_restore(folder: Path, state: dict) -> None:
     state["production"] = False
     state.pop("promoted", None)
     state.pop("activated", None)
+    state.pop("refresh", None)
     state.pop("guard_id", None)
     snapshots = state.pop("guarded_backup", None)
     state.pop("repair", None)

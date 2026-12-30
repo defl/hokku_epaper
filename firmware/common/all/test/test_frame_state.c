@@ -49,6 +49,7 @@ static void test_worst_case_fits_caller_buffer(void)
         .clk_now = 4102444800LL, .next_ep = 4102444800LL,
         .sleep_err_known = 1, .sleep_err_s = -86400,
         .cal_known = 1, .cal_ppm = -150000, .wifi_cached = 0,
+        .ota_trial = true, .ota_blocked = true, .running_slot = 2,
     };
     frame_state_build(buf, sizeof(buf), &fs);
     size_t n = strlen(buf);

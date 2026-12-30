@@ -200,6 +200,49 @@ def test_f13_trial_rollback_survives_rename_restart_and_library_change(app_confi
     assert error and "rollback" in error and "1.4.0" in error and "1.3.0" in error
 
 
+def test_f13_failed_or_stale_consent_cannot_authorise_a_write(app_config, monkeypatch):
+    manager = SingleThreadedImageManager(app_config)
+    scheduler = ServeScheduler(manager)
+    mac = "02:12:34:ab:cd:ef"
+    target = "1.2.9"
+
+    def poll():
+        sid = scheduler.record_screen_call(
+            "Den",
+            "1.1.1.1",
+            300,
+            "photo.png",
+            None,
+            {"ota": 1, "ota_oem": 1},
+            firmware_version="1.2.8",
+            screen_model="bigme_f13",
+            mac=mac,
+            ota_version=target,
+        )
+        return scheduler.ota_signal_for(sid, "bigme_f13", mac, target, 5, replace_factory=True)
+
+    def fail_save(payload):
+        raise OSError("disk full")
+
+    assert not poll()
+    with monkeypatch.context() as patch:
+        patch.setattr(scheduler, "_atomic_write_json", fail_save)
+        with pytest.raises(OSError, match="disk full"):
+            scheduler.set_ota_pending("Den", True, f13_target=target, replace_factory_mac=mac)
+    assert not poll()
+
+    scheduler.set_ota_pending("Den", True, f13_target=target, replace_factory_mac=mac)
+    # A persisted target edited independently of the consent cannot reuse it.
+    db = Path(app_config.cache_dir) / "serve_scheduler.json"
+    data = json.loads(db.read_text())
+    target = "1.3.0"
+    data["f13_ota_targets"][scheduler.resolve(name="Den")] = target
+    db.write_text(json.dumps(data))
+    scheduler = ServeScheduler(manager)
+    assert not poll()
+    assert not scheduler.is_ota_pending("Den")
+
+
 def test_f13_reflash_cannot_follow_a_changed_library_pin(app_config):
     scheduler = ServeScheduler(SingleThreadedImageManager(app_config))
     mac = "02:12:34:ab:cd:ef"

@@ -85,6 +85,7 @@ from hokku.webserver.screen_headers import (
     parse_frame_state,
     parse_mac_header,
     parse_screen_model,
+    reports_f13_oem,
     screen_name_valid,
 )
 from hokku.webserver.time_utils import calculate_sleep_seconds, format_duration_human
@@ -362,15 +363,23 @@ def create_app(
                 resp.headers["X-Screen-Name"] = screen_name
             # All polls carry receipts, but only an image response can start
             # a download. Check both this request and the current scheduler state.
+            replace_factory = reports_f13_oem(frame_state, screen_model)
             if (
                 served_name is not None
                 and model_fw_version
                 and advertises_ota(frame_state, screen_model)
                 and scheduler.ota_signal_for(
-                    sid, screen_model, screen_mac, model_fw_version, OTA_MAX_ATTEMPTS
+                    sid,
+                    screen_model,
+                    screen_mac,
+                    model_fw_version,
+                    OTA_MAX_ATTEMPTS,
+                    replace_factory=replace_factory,
                 )
             ):
                 resp.headers["X-Firmware-Update"] = model_fw_version
+                if replace_factory:
+                    resp.headers["X-Replace-Factory"] = "1"
                 logger.info(
                     "Signalling OTA to %s [%s] (-> %s)", screen_name, screen_model, model_fw_version
                 )
@@ -438,11 +447,22 @@ def create_app(
             abort(400, "Conflicting screen models")
         model_arg = requested or reported
         model = parse_screen_model(model_arg) if model_arg else "huessen_epf1301"
-        app_image = _firmware_store().effective_app_image(model)
+        store = _firmware_store()
+        # Resolve once: a concurrent pin change must not label one image
+        # with another version. Validate the actual bytes after reading.
+        variant = store.effective(model) if model == "bigme_f13" else None
+        if model == "bigme_f13":
+            if not variant or not variant.path:
+                abort(404)
+            app_image = firmware_registry.app_image_from_file(model, variant.path)
+        else:
+            app_image = store.effective_app_image(model)
         if not app_image:
             logger.error("OTA firmware.bin requested for model %r but no firmware found", model)
             abort(404)
         resp = make_response(app_image)
+        if variant:
+            resp.headers["X-Firmware-Version"] = variant.version
         resp.headers["Content-Type"] = "application/octet-stream"
         resp.headers["Content-Disposition"] = "attachment; filename=hokku-app.bin"
         return resp
@@ -899,11 +919,16 @@ def create_app(
         Body: {"enabled": bool}. Signalled to the device on its next poll (only if
         OTA-capable). An upgrade retries until the device reports the new version;
         a same-version re-flash is one-shot. Available regardless of version so the
-        user can also re-flash the current firmware."""
+        user can also re-flash the current firmware. An F13 with a factory
+        fallback requires "replace_factory": true and the displayed "mac"
+        and "target" to guard against a stale screen or selection."""
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "expected a JSON object"}), 400
         enabled = body.get("enabled", True)
-        if not isinstance(enabled, bool):
-            return jsonify({"error": "enabled must be a boolean"}), 400
+        replace_factory = body.get("replace_factory", False)
+        if not isinstance(enabled, bool) or not isinstance(replace_factory, bool):
+            return jsonify({"error": "enabled and replace_factory must be booleans"}), 400
         if not enabled:
             state.scheduler.clear_ota_pending(name)
             return jsonify({"ok": True, "ota_pending": False})
@@ -921,6 +946,13 @@ def create_app(
         has_firmware = model_version if model else any(store.effective_versions().values())
         if not has_firmware:
             return jsonify({"error": "no firmware available for this screen"}), 409
+        if replace_factory and (
+            not entry
+            or not entry.ota_oem
+            or body.get("mac") != entry.mac
+            or body.get("target") != model_version
+        ):
+            return jsonify({"error": "Factory replacement does not match this frame or image"}), 409
         # Re-flash vs upgrade: if the device already runs the target version, the
         # update can't be confirmed by a version change, so it's a one-shot.
         current = state.scheduler.get_screen_firmware_version(name)
@@ -931,6 +963,7 @@ def create_app(
                 True,
                 reflash=reflash,
                 f13_target=model_version if model == "bigme_f13" else None,
+                replace_factory_mac=entry.mac if replace_factory and entry else None,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 409

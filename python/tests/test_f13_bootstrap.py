@@ -629,12 +629,18 @@ def demote(d, folder, stock, guarded, confirm=YES, **kwargs):
     )
 
 
-def paired(stock, tmp_path):
+def enrolled_production(stock, tmp_path):
     image = make_image(app_tail=b"enrolled")
     d, folder = staged(stock, tmp_path, image)
     prove(d, folder, stock)
     assert production(d, folder, stock, image)
     runtime(d, 1)
+    d.changes.clear()
+    return d, folder, image
+
+
+def paired(stock, tmp_path):
+    d, folder, image = enrolled_production(stock, tmp_path)
     assert transition_to(d, folder, stock, image, "pair-slots")
     d.changes.clear()
     return d, folder, image
@@ -1008,6 +1014,76 @@ def test_reverse_pending_sector_then_resume_every_mutation(stock, tmp_path, op, 
         assert demote(unit, work, stock, guarded)
         assert unit.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
         assert unit.data[b.SLOT1_APP :] == original[b.SLOT1_APP :]
+
+
+@pytest.mark.parametrize("active", [0, 1])
+def test_adopt_quarantined_ota_only_from_confirmed_slot_then_repair(stock, tmp_path, active):
+    d, folder, enrolled = enrolled_production(stock, tmp_path)
+    image = make_image(app_tail=b"wireless update")
+    install_ota_slot(d, active, image)
+    peer = slots.SLOT_APP[1 - active]
+    d.data[peer : peer + b.SEC] = b.BLANK
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = b.build_fdcm(active).ljust(b.OTA_SIZE, b"\xff")
+    runtime(d, active)
+    with pytest.raises(ValueError):
+        adopt(d, folder, stock, image)
+    runtime(d, 1 - active, active)
+    with pytest.raises(ValueError, match="not the confirmed"):
+        adopt(d, folder, stock, image)
+    runtime(d, active, 1 - active)
+    with pytest.raises(ValueError, match="Confirmed OTA source"):
+        adopt(d, folder, stock, enrolled)
+    assert not b.load_state(folder, stock).get("paired")
+    assert adopt(d, folder, stock, image)
+    assert not d.changes
+    assert transition_to(d, folder, stock, image, "repair-slot")
+    if active == 0:
+        assert select(d, folder, stock, image, 1)
+    assert transition_to(d, folder, stock, image, "restore-factory")
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    assert b.restore(d, folder, stock, confirm=YES, report=QUIET)
+    assert d.data == stock
+
+
+def test_adopt_ota_validates_peer_and_never_promotes_it_to_tested(stock, tmp_path):
+    d, folder, old = enrolled_production(stock, tmp_path)
+    with pytest.raises(ValueError):
+        adopt(d, folder, stock, old)  # OEM is not OTA evidence.
+    source = make_image(app_tail=b"selected")
+    peer = make_image(app_tail=b"another version")
+    install_ota_slot(d, 0, source)
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = stock[b.OTA_ADDR : b.SLOT1_APP]
+    runtime(d, 0)
+    install_ota_slot(d, 1, make_image(trial=True))
+    with pytest.raises(ValueError, match="build mode"):
+        adopt(d, folder, stock, source)
+    install_ota_slot(d, 1, peer)
+    journal = (folder / b.STATE_NAME).read_bytes()
+    for addr in (
+        0,
+        b.SYSINFO_ADDR,
+        b.MAX_IMAGE - 1,
+        b.SLOT1_APP + transition.APP_SIZE - 1,
+        b.STORE + b.SEC + 24 + 56,
+    ):
+        d.data[addr] ^= 1
+        with pytest.raises(ValueError):
+            adopt(d, folder, stock, source)
+        d.data[addr] ^= 1
+
+    def swap(action):
+        if action == "adopt-ota":
+            d.data[b.SYSINFO_ADDR] ^= 1
+        return True
+
+    with pytest.raises(ValueError, match="identity"):
+        adopt(d, folder, stock, source, swap)
+    d.data[b.SYSINFO_ADDR] ^= 1
+    assert (folder / b.STATE_NAME).read_bytes() == journal
+    assert adopt(d, folder, stock, source)
+    with pytest.raises(ValueError, match="not a tested"):
+        select(d, folder, stock, peer, 1)
+    assert not d.changes
 
 
 @pytest.mark.parametrize("active", [0, 1])
@@ -1660,7 +1736,7 @@ def cli(stock, tmp_path, monkeypatch):
 
 def test_cli_requires_the_pinned_sha_for_stage_and_activate(cli):
     run, _ = cli
-    for op in ("stage", "activate"):
+    for op in ("stage", "activate", "refresh-production", "adopt-ota"):
         with pytest.raises(SystemExit):
             run(op, "--image", str(run.image))
     with pytest.raises(SystemExit):
@@ -1748,6 +1824,42 @@ def test_cli_rehearses_full_promotion_and_activation_without_proof(stock, tmp_pa
         if op == "promote":
             prove(d, folder, stock)
             assert transition_to(d, folder, stock, image, op)
+
+
+def test_cli_refresh_needs_qualified_stock_and_adoption_is_explicit(stock, tmp_path, monkeypatch):
+    d, folder, guarded, image, _ = promoted(stock, tmp_path, migrated=True)
+    path = tmp_path / "update.img"
+    new = make_image(app_tail=b"new release")
+    path.write_bytes(new)
+    args = ["--backup", str(folder), "--port", "p", "--image", str(path), "--sha256", sha(new)]
+    monkeypatch.setattr(f13_setup.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(d, "close", lambda: None, raising=False)
+    monkeypatch.setattr(f13_setup, "connect", lambda *a: pytest.fail("connected"))
+    for flags in ([], ["--fast"], ["--fast", "--entry", "rescue"]):
+        assert f13_setup.main(["refresh-production", *args, "--write", *flags]) == 1
+    assert production(d, folder, stock, image)
+    install_ota_slot(d, 0, new)
+    runtime(d, 0)
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = stock[b.OTA_ADDR : b.SLOT1_APP]
+    d.changes.clear()
+    monkeypatch.setattr(f13_setup, "connect", lambda *a: (d, False))
+    journal = (folder / b.STATE_NAME).read_bytes()
+    messages = []
+    assert b.status(d, folder, stock, report=messages.append) == "factory"
+    assert any("adopt-ota" in message for message in messages)
+    command = ["adopt-ota", *args, "--entry", "rescue"]
+    assert f13_setup.main(command) == 0
+    assert (folder / b.STATE_NAME).read_bytes() == journal
+    answers = iter(["recovery-proven", "cancel", "recovery-proven", "adopt-ota"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert f13_setup.main([*command, "--write"]) == 1
+    assert (folder / b.STATE_NAME).read_bytes() == journal
+    assert f13_setup.main([*command, "--write"]) == 0
+    assert b.load_state(folder, stock)["paired"]
+    assert not (folder / b.GUARDED_STORE).exists()
+    with pytest.raises(ValueError, match="No matching"):
+        demote(d, folder, stock, guarded)
+    assert not d.changes
 
 
 def test_cli_inspect_is_offline(cli, monkeypatch, capsys):

@@ -313,6 +313,7 @@ static void build_frame_state(char *buf, size_t sz)
         .ota_blocked     = !hokku_ab_ready(),
         .ota_trial       = g_ota_pending != 0,
         .ota_oem         = g_factory_fallback != 0,
+        .running_slot    = image_get_running_seq() + 1,
 #endif
     };
     frame_state_set_schedule(&fs, &st->sched);

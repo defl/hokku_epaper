@@ -503,7 +503,10 @@
   .screen-warning ul { margin: 6px 0 0 20px; padding: 0; }
 
   /* ── State details modal ──────────────────────────────────── */
-  .screen-config-modal { max-width: 420px; }
+  .modal.screen-config-modal { max-height: 90vh; overflow-y: auto; }
+  .factory-warning { margin: 12px 0; padding-left: 12px; border-left: 3px solid var(--vermilion); }
+  .screen-config-modal .factory-warning p { color: var(--ink); margin: 0 0 8px; font-size: 0.92em; }
+  .factory-warning label:not([hidden]) { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
   .screen-config-modal .config-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--bamboo-soft); }
   .screen-config-modal .config-row:last-child { border-bottom: none; }
   .screen-config-modal .config-row label:first-child { min-width: 140px; font-weight: 500; color: var(--stone); flex-shrink: 0; }
@@ -1165,9 +1168,11 @@ python tools/f13_setup.py inspect --backup "$BACKUP"</pre>
               boot. Keep the original backup and journal together.</p>
             <pre>python tools/f13_setup.py promote --port "$PORT" --backup "$BACKUP" --image "$IMAGE" --sha256 "$SHA256"</pre>
           </details>
-          <p>Staging, activation and replacing factory slot 0 are separate local
-            decisions. Follow the installer and recovery notes for each one.
-            OTA stays off until both slots contain production firmware.</p>
+          <p>Stage and activate locally using the installer and recovery notes.
+            This keeps the factory app in slot 0. On supported builds, once Hokku
+            confirms its boot in slot 1, you can choose to replace the factory app
+            with the first wireless update in Screen Config. Keep this frame’s
+            original backup for USB restoration.</p>
           <p>For local provisioning, verify the server address from the frame’s LAN:
             <code id="flash-f13-url">Use the server’s LAN address and /hokku/screen/</code>.
             Enter Wi-Fi credentials privately on the USB host.</p>
@@ -3544,18 +3549,26 @@ async function setScreenRename(name, newName) {
   }
 }
 
-// Toggle the one-shot "update firmware on next refresh" flag for a screen.
-// The device performs the OTA the next time it polls (if it is OTA-capable).
-async function setScreenOtaPending(name, checkbox) {
+async function setScreenOtaPending(name, checkbox, consent, mac, target) {
   const enabled = checkbox.checked;
+  const body = {enabled};
+  if (consent && enabled) {
+    if (!consent.checked) {
+      checkbox.checked = false;
+      return;
+    }
+    Object.assign(body, {replace_factory: true, mac, target});
+  }
+  if (consent) consent.disabled = true;
   checkbox.disabled = true;
   try {
     const r = await fetch(`/hokku/api/screens/${encodeURIComponent(name)}/update`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({enabled}),
+      body: JSON.stringify(body),
     });
     if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    if (!checkbox.isConnected) return;
     if (lastScreens[name]) lastScreens[name].ota_pending = enabled;
     const statusEl = document.getElementById('ota-pending-status');
     if (statusEl) statusEl.textContent = enabled
@@ -3565,7 +3578,12 @@ async function setScreenOtaPending(name, checkbox) {
     checkbox.checked = !enabled;
     alert('Could not change the firmware schedule: ' + e.message);
   } finally {
-    checkbox.disabled = false;
+    if (consent) {
+      consent.checked = false;
+      consent.disabled = false;
+      consent.parentElement.hidden = checkbox.checked;
+    }
+    checkbox.disabled = !!consent && !checkbox.checked;
   }
 }
 
@@ -3708,8 +3726,8 @@ function showScreenConfig(name) {
       body += `<p class="flash-note">${s.renamable
         ? 'This frame is not advertising OTA. It can be renamed over Wi-Fi.'
         : 'Guarded and trial F13 builds do not support remote updates.'}
-        The first A/B conversion requires a local operator and replaces the factory app.
-        OTA stays off until both slots contain production firmware.</p>`;
+        Wait for a confirmed boot. Older stock-preserving builds need a local
+        USB update before they can offer a first wireless update.</p>`;
       body += `<button type="button" class="btn btn-secondary btn-small"
           onclick="document.getElementById('screen-config-close').click(); openF13Guide()">F13 local USB setup</button>`;
     } else {
@@ -3725,8 +3743,23 @@ function showScreenConfig(name) {
     const action = upToDate ? 'Re-flash the current version'
       : compareVersions(curFw, bundledForThis) > 0 ? 'Downgrade firmware' : 'Update firmware';
     body += `<div class="flash-note">Library selection: <strong>${escapeHtml(bundledForThis)}</strong></div>`;
+    if (f13 && s.state?.ota_oem === 1) {
+      body += `<div class="factory-warning">
+        <p><strong>The first wireless update erases the factory app.</strong>
+          It replaces the only copy on this frame, in slot 0. The current Hokku
+          app in slot 1 stays available for rollback.</p>
+        <p>Restoring factory firmware requires USB access and this frame’s own
+          verified backup. A running app’s USB rescue command is not independent
+          hardware recovery.</p>
+        <label ${s.ota_pending ? 'hidden' : ''}>
+          <input type="checkbox" id="ota-replace-factory" autocomplete="off">
+          <span>I’ve kept this frame’s backup and agree to replace the factory
+            app with Hokku ${escapeHtml(bundledForThis)}.</span>
+        </label>
+      </div>`;
+    }
     body += `<label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-        <input type="checkbox" ${s.ota_pending ? 'checked' : ''} onchange="setScreenOtaPending('${safeName}', this)">
+        <input type="checkbox" id="ota-schedule" autocomplete="off" ${s.ota_pending ? 'checked' : ''}>
         <span>${action} on next refresh</span>
       </label>`;
     body += `<div id="ota-pending-status" class="flash-note">${s.ota_pending ? 'Will update on next refresh.' : 'Not scheduled to update.'}</div>`;
@@ -3735,6 +3768,17 @@ function showScreenConfig(name) {
 
   document.getElementById('screen-config-title').textContent = `Config — ${name}`;
   document.getElementById('screen-config-body').innerHTML = body;
+  const schedule = document.getElementById('ota-schedule');
+  const consent = document.getElementById('ota-replace-factory');
+  if (consent) {
+    schedule.disabled = !schedule.checked;
+    consent.onchange = () => { schedule.disabled = !consent.checked; };
+  }
+  if (schedule) {
+    // Bind to the frame and selection displayed when the dialog opened,
+    // not a newer dashboard refresh behind it.
+    schedule.onchange = () => setScreenOtaPending(name, schedule, consent, s.mac, bundledForThis);
+  }
 
   const modal = document.getElementById('screen-config-modal');
   modal.classList.add('show');

@@ -550,7 +550,9 @@ def test_firmware_bin_model_aware_dispatch(app_config, tmp_path, monkeypatch):
     # No model -> huessen (back-compat); explicit model -> that model's bytes.
     assert client.get("/hokku/firmware.bin").data == b"HUESSEN"
     assert client.get("/hokku/firmware.bin?model=seeedstudio_e1004").data == b"SEEED_IMG"
-    assert client.get("/hokku/firmware.bin?model=bigme_f7").data == b"AWIHBIGME_IMG"
+    f7 = client.get("/hokku/firmware.bin?model=bigme_f7")
+    assert f7.data == b"AWIHBIGME_IMG"
+    assert "X-Firmware-Version" not in f7.headers
     assert (
         client.get("/hokku/firmware.bin", headers={"X-Screen-Model": "bigme_f7"}).data
         == b"AWIHBIGME_IMG"
@@ -899,8 +901,9 @@ def test_f13_ota_signal_requires_a_new_request_after_conversion(
 
 
 @pytest.mark.parametrize("initial", ["1.3.0", "1.4.0"], ids=["upgrade", "reflash"])
+@pytest.mark.parametrize("factory", [False, True], ids=["paired", "factory"])
 def test_f13_waits_for_confirmed_boot_after_one_signal(
-    app_config, tmp_path, monkeypatch, make_test_image, initial
+    app_config, tmp_path, monkeypatch, make_test_image, initial, factory
 ):
     monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
     monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: "1.4.0")
@@ -919,9 +922,16 @@ def test_f13_waits_for_confirmed_boot_after_one_signal(
         "X-Firmware-Version": initial,
         "X-Frame-State": '{"ota":1}',
     }
+    body: dict[str, object] = {"enabled": True}
+    if factory:
+        headers["X-Frame-State"] = '{"ota":1,"ota_oem":1}'
+        body.update(replace_factory=True, mac=headers["X-Screen-Mac"], target="1.4.0")
     assert client.get(url, headers=headers).status_code == 200
-    assert client.post(api + "Den/update", json={"enabled": True}).status_code == 200
-    assert client.get(url, headers=headers).headers["X-Firmware-Update"] == "1.4.0"
+    assert client.post(api + "Den/update", json=body).status_code == 200
+    state.scheduler = ServeScheduler(state.manager)
+    signal = client.get(url, headers=headers)
+    assert signal.headers["X-Firmware-Update"] == "1.4.0"
+    assert signal.headers.get("X-Replace-Factory") == ("1" if factory else None)
     assert state.scheduler.is_ota_pending("Den")
     assert client.post(api + "Den/rename", json={"name": "Hall"}).status_code == 200
 
@@ -933,6 +943,7 @@ def test_f13_waits_for_confirmed_boot_after_one_signal(
     trial = client.get(url, headers=headers)
     assert trial.headers["X-Screen-Name"] == "Hall"
     assert "X-Firmware-Update" not in trial.headers
+    assert "X-Replace-Factory" not in trial.headers
     screen = client.get("/hokku/api/status").get_json()["screens"]["Hall"]
     assert screen["ota_pending"] and screen["ota_awaiting_confirmation"]
     assert not screen["ota_capable"] and screen["ota_error"] == "previous failure"
@@ -958,6 +969,83 @@ def test_f13_waits_for_confirmed_boot_after_one_signal(
     assert not screen["ota_pending"] and not screen["ota_awaiting_confirmation"]
     assert screen["ota_capable"] and screen["ota_error"] is None
     assert "X-Firmware-Update" not in client.get(url, headers=headers).headers
+    # The next update is paired and must not reuse the first opt-in.
+    assert client.post(api + "Hall/update", json={"enabled": True}).status_code == 200
+    paired = client.get(url, headers=headers)
+    assert paired.headers["X-Firmware-Update"] == "1.4.0"
+    assert "X-Replace-Factory" not in paired.headers
+
+
+def test_f13_factory_consent_is_explicit_and_bound_to_frame_and_target(
+    app_config, tmp_path, monkeypatch, make_test_image
+):
+    selected = "1.2.9"
+    monkeypatch.setattr(bigme_f13_firmware, "firmware_image_file", lambda: None)
+    monkeypatch.setattr(bigme_f13_firmware, "bundled_firmware_version", lambda: selected)
+    state = _bare_state(replace(app_config, firmware_dir=str(tmp_path / "fw")))
+    state.manager.set_known_models({"bigme_f13"})
+    make_test_image(Path(app_config.upload_dir) / "frame.png")
+    state.manager.sync()
+    state.manager.wait_for_idle()
+    client = _client(state, tmp_path)
+    update = "/hokku/api/screens/Den/update"
+    mac = "02:12:34:ab:cd:ef"
+    other_mac = "02:12:34:ab:cd:01"
+    headers = {
+        "X-Screen-Name": "Den",
+        "X-Screen-Model": "bigme_f13",
+        "X-Screen-Mac": mac,
+        "X-Firmware-Version": "1.2.8",
+        "X-Frame-State": '{"ota":1,"ota_oem":1}',
+    }
+    consent = {"enabled": True, "replace_factory": True, "mac": mac, "target": selected}
+
+    def no_signal(changes=None, status=200):
+        r = client.get("/hokku/screen/", headers={**headers, **(changes or {})})
+        assert r.status_code == status
+        assert "X-Replace-Factory" not in r.headers and "X-Firmware-Update" not in r.headers
+
+    no_signal({"X-Frame-State": '{"ota":0}', "X-Firmware-Version": "1.2.7"})
+    assert client.post(update, json=consent).status_code == 409
+    no_signal()
+    for body in ({"enabled": True}, {"replace_factory": False}, {}):
+        assert client.post(update, json=body).status_code == 409
+    for invalid in (1, "true", None):
+        assert client.post(update, json={"replace_factory": invalid}).status_code == 400
+    for omitted in ("mac", "target"):
+        partial = {k: v for k, v in consent.items() if k != omitted}
+        assert client.post(update, json=partial).status_code == 409
+    for stale in ({"mac": other_mac}, {"target": "1.3.0"}):
+        assert client.post(update, json={**consent, **stale}).status_code == 409
+    no_signal()
+
+    assert client.post(update, json=consent).status_code == 200
+    no_signal({"X-Screen-Mac": other_mac})
+    no_signal({"X-Screen-Model": "bigme_f7"}, status=409)
+    no_signal({"X-Screen-Mac": ""}, status=409)
+    with monkeypatch.context() as patch:
+        patch.setattr(state.manager, "panel_bytes_for_model_orientation", lambda *args: None)
+        no_signal(status=503)
+    assert state.scheduler.is_ota_pending("Den")
+    assert client.post(update, json={"enabled": False}).status_code == 200
+    state.scheduler = ServeScheduler(state.manager)
+    no_signal()
+
+    assert client.post(update, json=consent).status_code == 200
+    selected = "1.3.0"
+    no_signal()
+    selected = "1.2.9"
+    no_signal()
+    assert not state.scheduler.is_ota_pending("Den")
+
+    # A change of fallback in either direction invalidates the request.
+    assert client.post(update, json=consent).status_code == 200
+    no_signal({"X-Frame-State": '{"ota":1}'})
+    assert client.post(update, json=consent).status_code == 409
+    assert client.post(update, json={"enabled": True}).status_code == 200
+    state.scheduler = ServeScheduler(state.manager)
+    no_signal()
+    assert not state.scheduler.is_ota_pending("Den")
 
 
 def test_f13_foreign_polls_cannot_claim_or_create_ota_work(app_config, tmp_path, monkeypatch):
