@@ -123,7 +123,7 @@ static void test_chain(void)
     install(1, 0);
     CHECK(f13_valid_slot(&layout, 0, 0) && checked == 0);
     CHECK(f13_valid_slot(&layout, 1, 1) && checked == 1);
-    CHECK(!f13_factory_slot(&layout));
+    CHECK(f13_valid_slot(&layout, 0, 1) == F13_SLOT_PRODUCTION);
     CHECK(!f13_valid_slot(NULL, 0, 1));
     CHECK(!f13_valid_slot(&layout, 2, 1));
     image_ota_param_t copy = layout;
@@ -196,7 +196,7 @@ static void test_identity(void)
     app[245] = 0;
     CHECK(!f13_valid_slot(&layout, 0, 1));
     app = install(0, 1);
-    CHECK(f13_valid_slot(&layout, 0, 1) && f13_factory_slot(&layout));
+    CHECK(f13_valid_slot(&layout, 0, 1) == F13_SLOT_FACTORY);
     CHECK(!f13_valid_slot(&layout, 0, 0));
     REJECT(0x28000, next_addr, 0xf5000);
     REJECT(0xe1000, id, IMAGE_APP_XIP_ID);
@@ -233,7 +233,8 @@ static void record(unsigned count, unsigned pending, unsigned confirmed)
 {
     static const uint8_t header[] = {0xa5, 0x5a, 0x5a, 0xa5, 16, 0, 64, 0};
     hokku_state_t rec = { .magic = HOKKU_STATE_MAGIC, .version = HOKKU_STATE_VERSION,
-                          .ota_pending = pending, .confirmed_slot = confirmed };
+                          .ota_pending = pending, .confirmed_slot = confirmed,
+                          .confirmed_tag = {0x23, 0x45} };
     rec.crc = frame_proto_crc32(0, (const uint8_t *)&rec, 56);
     memset(state_area, 0xff, sizeof(state_area));
     memcpy(state_area, header, sizeof(header));
@@ -245,38 +246,44 @@ static void record(unsigned count, unsigned pending, unsigned confirmed)
 
 static void test_trust(void)
 {
+    hokku_state_t rec;
     memset(state_area, 0xff, sizeof(state_area));
-    CHECK(!f13_peer_trusted(0));
+    CHECK(!f13_read_confirmation(&rec));
     record(1, 0, 2);
-    CHECK(f13_peer_trusted(0) && f13_peer_trusted(1) && !f13_peer_trusted(2));
+    CHECK(f13_read_confirmation(&rec) && rec.confirmed_slot == 2 && !rec.ota_pending);
     record(8, 1, 2);
-    CHECK(!f13_peer_trusted(0) && f13_peer_trusted(1));
+    CHECK(f13_read_confirmation(&rec) && rec.confirmed_slot == 2 && rec.ota_pending == 1);
     record(127, 2, 1);
-    CHECK(f13_peer_trusted(0) && !f13_peer_trusted(1));
+    CHECK(f13_read_confirmation(&rec) && rec.confirmed_slot == 1 && rec.ota_pending == 2 &&
+          rec.confirmed_tag[0] == 0x23 && rec.confirmed_tag[1] == 0x45);
+    state_area[24 + 126 * 64 + 54] ^= 1;  /* damaged tag */
+    CHECK(!f13_read_confirmation(&rec));
     record(2, 0, 1);
     state_area[24 + 64 + 52] ^= 2;  /* pending byte torn */
-    CHECK(!f13_peer_trusted(0));
+    CHECK(!f13_read_confirmation(&rec));
     record(2, 0, 1);
     state_area[8] = 0xfd;  /* SDK would still select record two */
-    CHECK(!f13_peer_trusted(1));
+    CHECK(!f13_read_confirmation(&rec));
     record(1, 0, 1);
     state_area[4] = 0xff;
-    CHECK(!f13_peer_trusted(1));
+    CHECK(!f13_read_confirmation(&rec));
     record(0, 0, 1);
-    CHECK(!f13_peer_trusted(0));
+    CHECK(!f13_read_confirmation(&rec));
     record(128, 0, 1);
-    CHECK(!f13_peer_trusted(0));
+    CHECK(!f13_read_confirmation(&rec));
     record(1, 3, 1);
-    CHECK(!f13_peer_trusted(1));
+    CHECK(!f13_read_confirmation(&rec));
     record(1, 1, 1);
-    CHECK(!f13_peer_trusted(1));
+    CHECK(!f13_read_confirmation(&rec));
     record(1, 0, 0);
-    CHECK(!f13_peer_trusted(1));
+    CHECK(!f13_read_confirmation(&rec));
+    record(1, 0, 3);
+    CHECK(!f13_read_confirmation(&rec));
     record(1, 0, 2);
     fail_at = HOKKU_STATE_ADDR + 24;
-    CHECK(!f13_peer_trusted(0));
+    CHECK(!f13_read_confirmation(&rec));
     fail_at = HOKKU_STATE_ADDR;
-    CHECK(!f13_peer_trusted(1));
+    CHECK(!f13_read_confirmation(&rec));
 }
 
 int main(void)

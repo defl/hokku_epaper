@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from hokku.common.xr872.catch import open_stable
 from hokku.common.xr872.flasher import FAST_BAUD, XR872Flasher
 from hokku.common.xr872.identity import MODEL_BIGME_F13, identify_stock
-from hokku.screens.bigme_f13 import bootstrap, transition
+from hokku.screens.bigme_f13 import bootstrap, link, transition
 
 CH340 = (0x1A86, 0x7523)
 TRANSITIONS = (
@@ -27,7 +27,7 @@ TRANSITIONS = (
     "select-zero",
     "select-one",
 )
-WRITES = ("stage", "activate", "rescue-selector", "restore", *TRANSITIONS)
+WRITES = ("stage", "activate", "demote", "rescue-selector", "restore", *TRANSITIONS)
 
 EPILOG = """\
 Each step is its own BROM session and re-identifies the unit. Write steps list
@@ -43,13 +43,16 @@ every region first and are dry runs until --write.
                re-verifies loader, stock slot 0 and slot 1, then selects slot 1
                (production and guarded images also need --production-from-stock)
 
+  link-check --fast two complete reads, repeat from a second fresh stock boot
   promote           replace a journalled guarded image with production (stock selected)
+  demote            restore the prior guarded image and settings (stock selected)
   pair-slots        replace the factory app with the confirmed slot 1 build; enables OTA
   repair-slot       clone confirmed selected production into its paired peer, header last
   restore-factory   reconstruct the factory app with verified production slot 1 selected
   select-zero       recover a paired selector onto confirmed slot 0
   select-one        recover onto confirmed or tested slot 1 before restoring factory slot 0
-  All need --image and --sha256. Occupied-slot writes require recovery proof.
+  Transitions need --image and --sha256. Occupied-slot writes require recovery proof.
+  promote, demote and persistent activation also require --fast and two link checks.
   Re-run the same command if a time budget stops the operation.
 
 Recovery:
@@ -79,7 +82,9 @@ def _opener(port: str):
             raise bootstrap.PortAbsent(f"{port} is not present")
         if len(devices) != 1 or (devices[0].vid, devices[0].pid) != CH340:
             raise ValueError("Choose the connected F13's CH340 port explicitly")
-        return open_stable(port)
+        ser = open_stable(port)
+        ser.write_timeout = 2.0
+        return ser
 
     return open_port
 
@@ -99,8 +104,12 @@ def connect(port: str, entry: str, timeout: float) -> tuple[XR872Flasher, bool]:
             return bootstrap.enter_from_hokku(ser), False
         if entry == "stock":
             identity = identify_stock(ser)
-            if identity is None or identity.model_id != MODEL_BIGME_F13:
-                raise ValueError("No positive F13 stock reply; try immediately after wake")
+            if (
+                identity is None
+                or identity.model_id != MODEL_BIGME_F13
+                or identity.firmware_version != "2.2.8"
+            ):
+                raise ValueError("No supported F13 2.2.8 stock reply; try immediately after wake")
             print("Stock Bigme F13:", identity.firmware_version)
             ser.write(b"\r\n")
             ser.flush()
@@ -124,7 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument(
         "operation",
-        choices=("backup", "inspect", "status", *WRITES),
+        choices=("backup", "inspect", "status", "link-check", *WRITES),
     )
     ap.add_argument(
         "--backup", type=Path, required=True, help="private directory: backup pair and journal"
@@ -146,8 +155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--budget",
         type=float,
-        default=bootstrap.DEFAULT_BUDGET,
-        help="stage/restore: seconds of writing per session before stopping cleanly",
+        default=None,
+        help="operation budget in seconds (default: 180 for promote/demote, otherwise 90); independent of the hard session cutoff",
     )
     ap.add_argument(
         "--recovery",
@@ -170,12 +179,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
     op = args.operation
-    if op in ("stage", "activate", *TRANSITIONS) and (args.image is None or not args.sha256):
+    if op == "link-check" and (not args.fast or args.entry != "stock"):
+        ap.error("link-check requires --fast and a fresh --entry stock session")
+    if args.budget is None:
+        args.budget = 180 if op in ("promote", "demote") else bootstrap.DEFAULT_BUDGET
+    if op in ("stage", "activate", "demote", *TRANSITIONS) and (
+        args.image is None or not args.sha256
+    ):
         ap.error("stage and activate need --image and --sha256; so do slot transitions")
     if args.image is not None and op not in (
         "inspect",
         "stage",
         "activate",
+        "demote",
         "restore",
         *TRANSITIONS,
     ):
@@ -187,6 +203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not 10 <= args.budget <= 600:
         ap.error("--budget must be 10..600 seconds")
 
+    session: XR872Flasher | None = None
+    qualified_write = False
+    stock = b""
+
     def confirm(action: str) -> bool:
         if not args.write:
             print("Dry run: nothing written. Add --write to be asked.")
@@ -195,6 +215,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(PROOF_TEXT[action])
         if input(f"Type {action} to proceed: ") != action:
             raise ValueError("Cancelled")
+        if session is not None:
+            session.require_time(link.SECTOR_RESERVE)
         return True
 
     try:
@@ -211,19 +233,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         if op == "inspect":
             bootstrap.inspect(args.backup, stock, image if args.image else None, args.sha256)
             return 0
+        protected = op in ("promote", "demote")
         if op in ("stage", "activate"):
-            bootstrap.image_is_trial(image)
-        if op == "stage" and args.write:
+            mode = bootstrap._image_mode(image)
+            protected = op == "activate" and mode != "trial"
+        if op == "promote":
+            bootstrap.validate_image(image)
+        if op == "demote" and bootstrap._image_mode(image) != "guarded":
+            raise ValueError("Demotion requires the exact previous guarded image")
+        if args.write and op in ("stage", "activate", "demote", *TRANSITIONS):
             state = bootstrap.load_state(args.backup, stock)
             proof = bootstrap.recovery_proof(state, args.recovery)
-            if args.recovery == "external" and not confirm(proof):
+            if protected:
+                if args.entry != "stock":
+                    raise ValueError(
+                        "Start a fresh stock session, not an existing download session"
+                    )
+                if op == "activate" and not args.production_from_stock:
+                    raise ValueError("Persistent activation requires --production-from-stock")
+                if not args.fast:
+                    raise ValueError(
+                        "Use --fast after two link-check sessions; refusing slow persistent write"
+                    )
+                link.require_qualified(state, args.port)
+                qualified_write = True
+            if op == "stage" and args.recovery == "external" and not confirm(proof):
                 return 1
+        deadline = time.monotonic() + link.SESSION_SECONDS
         f, reenumerated = connect(args.port, args.entry, args.timeout)
         with f:
+            if args.write or args.fast:
+                session = f
+                f.deadline = deadline
+                f.require_time()
             if args.fast:
-                if not f.change_baud(FAST_BAUD) or not f.sync(attempts=5, timeout_per=0.2):
+                if not f.change_baud(FAST_BAUD) or not f.sync(attempts=1, timeout_per=0.5):
                     raise OSError("Fast serial link not verified; power cycle before reconnecting")
                 bootstrap.check_device(f)
+                if f.ser.baudrate != FAST_BAUD:
+                    raise OSError("Unexpected USB baud rate")
+            if op == "link-check":
+                link.qualify(f, args.backup, stock, args.port)
+                return 0
+            if protected:
+                link.check_protected(f, stock)
             if op == "status" or args.write:
                 if args.entry == "catch" and reenumerated:
                     bootstrap.record_entry(f, args.backup, stock, "catch")
@@ -231,6 +284,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print("No verified stock-to-ROM transition: not recorded as recovery proof")
                 elif args.entry == "rescue":
                     bootstrap.record_entry(f, args.backup, stock, "rescue")
+            operation_deadline = time.monotonic() + args.budget
+
+            def reserve(steps: int) -> None:
+                link.reserve_transition(f, steps, operation_deadline - time.monotonic())
+
             if op == "status":
                 bootstrap.status(f, args.backup, stock)
             elif op == "stage":
@@ -261,6 +319,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     dry_run=not args.write,
                     confirm=confirm,
                 )
+            elif op == "demote":
+                complete = transition.demote(
+                    f,
+                    args.backup,
+                    stock,
+                    image,
+                    args.sha256,
+                    recovery=args.recovery,
+                    dry_run=not args.write,
+                    confirm=confirm,
+                    budget=args.budget,
+                    reserve=reserve,
+                )
+                if args.write and not complete:
+                    return 2
             elif op in TRANSITIONS:
                 complete = transition.replace_inactive(
                     f,
@@ -269,6 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     image,
                     args.sha256,
                     operation=op,
+                    reserve=reserve if op == "promote" else None,
                     recovery=args.recovery,
                     dry_run=not args.write,
                     confirm=confirm,
@@ -283,6 +357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f, args.backup, stock, confirm=confirm, image=image, budget=args.budget
                 )
     except (ValueError, OSError, EOFError) as e:
+        if stock and isinstance(e, OSError) and (op == "link-check" or qualified_write):
+            link.invalidate(args.backup, stock)
         print(f"Stopped: {e}", file=sys.stderr)
         return 1
     return 0

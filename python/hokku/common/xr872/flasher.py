@@ -249,6 +249,30 @@ def frame_writesector(addr: int, data: bytes) -> bytes:
 class XR872Flasher:
     """Communicate with the XR872AT BROM over serial."""
 
+    # Optional monotonic cutoff supplied by the F13 installer. A session
+    # close to its cutoff must not begin another destructive command.
+    deadline: Optional[float] = None
+
+    def require_time(self, reserve: float = 0) -> None:
+        if self.deadline is not None and self.deadline - time.monotonic() <= reserve:
+            raise TimeoutError(
+                "USB session time exhausted; inspect in a new session before resuming"
+            )
+
+    def _transmit(self, data: bytes) -> None:
+        if self.deadline is None:
+            self.ser.write(data)
+            self.ser.flush()
+            return
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("USB deadline reached before transmission")
+        self.ser.write_timeout = min(2.0, left)
+        # tcdrain/flush has no bounded timeout. The ROM reply below is the
+        # completion barrier; do not risk waiting on a stalled driver first.
+        if self.ser.write(data) != len(data):
+            raise OSError("Short serial write; stop and inspect before resuming")
+
     def __init__(
         self,
         port: str = DEFAULT_PORT,
@@ -286,6 +310,8 @@ class XR872Flasher:
         """Read exactly n bytes within timeout seconds."""
         buf = b""
         deadline = time.monotonic() + timeout
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         while len(buf) < n:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -301,8 +327,7 @@ class XR872Flasher:
         self.ser.reset_input_buffer()
         for i in range(attempts):
             self._log(f"sync {i + 1}/{attempts}: → 0x55")
-            self.ser.write(bytes([SYNC_BYTE]))
-            self.ser.flush()
+            self._transmit(bytes([SYNC_BYTE]))
             # Read bytes until we see "OK" or the per-attempt timeout expires
             buf = b""
             deadline = time.monotonic() + timeout_per
@@ -322,8 +347,7 @@ class XR872Flasher:
         """Send a command frame and return the 12-byte BROM response, or None."""
         self._log(f"TX {len(frame)}B: {frame.hex()}")
         self.ser.reset_input_buffer()
-        self.ser.write(frame)
-        self.ser.flush()
+        self._transmit(frame)
         time.sleep(0.05)  # BROM needs ~20 ms to process before replying
         resp = self._read_exact(RESP_HDR_LEN, timeout=2.0)
         self._log(f"RX {len(resp)}B: {resp.hex()}")
@@ -394,6 +418,7 @@ class XR872Flasher:
 
     def erase_flash(self, addr: int, etype: int = ERASE_TYPE_64K) -> bool:
         """Erase flash at addr. etype 0x03 = 64 KB block, 0x01 = 4 KB sector."""
+        self.require_time(20)
         return self._ack_ok(self._send_cmd(frame_eraseflash(addr, etype)))
 
     def write_sector(self, addr: int, data: bytes) -> bool:
@@ -402,6 +427,7 @@ class XR872Flasher:
         Protocol: send 23-byte header → recv 12-byte ACK → send data → recv final ACK.
         """
         assert len(data) % 512 == 0
+        self.require_time(12)
         header = frame_writesector(addr, data)
         # Send header, wait for ACK
         resp = self._send_cmd(header)
@@ -410,8 +436,7 @@ class XR872Flasher:
             return False
         # Stream data to BROM
         self._log(f"TX data {len(data)}B @ 0x{addr:08X}")
-        self.ser.write(data)
-        self.ser.flush()
+        self._transmit(data)
         # Wait for final ACK (flash program can take a while per sector)
         bps = self.ser.baudrate / 10.0
         timeout = (len(data) / bps) * 2.0 + 10.0

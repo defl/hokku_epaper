@@ -1,6 +1,7 @@
 /* Real F13 migration, binary receiver and shared config against three private
  * flash regions. The two 0x501000 state sectors aren't even mapped here. */
 #include <stdio.h>
+#include <setjmp.h>
 #include <string.h>
 #include "board.h"
 #include "console/console.h"
@@ -118,6 +119,7 @@ static int save_station(void)
 static int sysinfo_default(void)
 {
     memset(sysinfo_get(), 0, sizeof(saved));
+    sysinfo_get()->mac_addr[3] = 17; /* re-derived from the same chip */
     return save_station();
 }
 
@@ -206,6 +208,42 @@ static void check_migrated(void)
     CHECK(!memcmp(sta->psk, legacy + 104, 64) && !sta->psk[64] && saved.mac_addr[3] == 17);
     CHECK(!strcmp(hokku_config_get()->server_url, OLD) && hokku_config_get()->use_dhcp);
     CHECK(!memcmp(sysinfo_get(), &saved, sizeof(saved)) && transcript_is("") && !_mock_uart_polls);
+}
+
+static jmp_buf rescue;
+static int sdk_error;
+int __real_sysinfo_init(void) { return sdk_error; }
+void hokku_rescue_enter_brom(void) { longjmp(rescue, 1); }
+
+static void test_sdk_handoff(void)
+{
+    setup();
+    sdk_error = 1;
+    if (!setjmp(rescue)) {
+        __wrap_sysinfo_init();
+        CHECK(0);
+    }
+    CHECK(!f13_provision_ready() && !sys_writes && !cfg_writes);
+    sdk_error = 0;
+    fault = SYS_WRITE;
+    if (!setjmp(rescue)) {
+        __wrap_sysinfo_init();
+        CHECK(0);
+    }
+    CHECK(!f13_provision_ready() && legacy[0x100] == STARTED);
+    /* A torn record can have valid mode and a damaged tail. The SDK loads
+     * it without a CRC; replay from clean defaults before starting WLAN. */
+    reboot();
+    CHECK(__wrap_sysinfo_init() == 0 && f13_provision_ready());
+    CHECK(sys_writes == 2 && saved.mac_addr[3] == 17);
+    CHECK(legacy[0x100] == COMMITTED && !memcmp(saved.wlan_sta_param.psk, legacy + 104, 64));
+    saved.wlan_mode = WLAN_MODE_HOSTAP;
+    reboot();
+    if (!setjmp(rescue)) {
+        __wrap_sysinfo_init();
+        CHECK(0);
+    }
+    CHECK(!f13_provision_ready() && !sys_writes && !cfg_writes);
 }
 
 static void test_interrupted_migration(void)
@@ -365,6 +403,7 @@ static void test_receive(void)
 
 int main(void)
 {
+    test_sdk_handoff();
     test_invalid_source();
     test_interrupted_migration();
     test_priority();

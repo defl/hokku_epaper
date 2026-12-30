@@ -30,10 +30,12 @@ new session has read the affected sector back.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import struct
+import tempfile
 import time
 import zlib
 from collections.abc import Callable
@@ -78,6 +80,11 @@ BLANK = b"\xff" * SEC
 
 STATE_NAME = "f13-state.json"
 STAGED_NAME = "f13-staged.img"
+GUARDED_IMAGE = "f13-guarded.img"
+GUARDED_STORE = "f13-guarded.bin"
+PRODUCTION_IMAGE = "f13-production.img"
+DEMOTE_SOURCE = "f13-demote.bin"
+DAILY = struct.pack("<I", 0xF13504FB)
 # Independent BROM entries (mask-ROM catch with a port re-enumeration) the
 # journal must hold before `activate --recovery catch`.
 RECOVERY_PROOFS = 2
@@ -283,12 +290,17 @@ def load_backup(folder: Path) -> bytes:
 
 def _write_private(path: Path, data: bytes) -> None:
     """Atomically replace *path* (0600) and make the rename durable."""
-    tmp = path.with_name(path.name + ".tmp")
-    with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    # Never truncate a predictable, possibly linked or world-readable stale
+    # temporary file. Some snapshots contain the owner's network credentials.
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
     directory_flag = getattr(os, "O_DIRECTORY", None)
     if directory_flag is not None:
         fd = os.open(path.parent, os.O_RDONLY | directory_flag)
@@ -504,6 +516,12 @@ def _identify_owner(device: XR872Flasher, stock: bytes, report: Report) -> bytes
     return _read(device, OTA_ADDR, OTA_SIZE)
 
 
+def _recheck_owner(device: XR872Flasher, stock: bytes, selector: bytes, report: Report) -> None:
+    """Re-bind a write to this unit after an unbounded operator prompt."""
+    if _identify_owner(device, stock, report) != selector:
+        raise ValueError("Boot selection changed during this session; nothing written")
+
+
 def _verify_fallback(device: XR872Flasher, stock: bytes, report: Report) -> None:
     _compare(device, 0, stock[:BL_SIZE], "Loader", report)
     _compare(device, BL_SIZE, stock[BL_SIZE:MAX_IMAGE], "Stock slot 0", report)
@@ -521,8 +539,8 @@ def _chain(image: bytes) -> bytes:
     return chain + b"\xff" * (-len(chain) % SEC)
 
 
-def _fdcm_record(data: bytes, size: int, label: str) -> bytes:
-    """Return the latest generation, rejecting impossible bitmaps and unowned tail data."""
+def _fdcm_records(data: bytes, size: int, label: str) -> list[bytes]:
+    """Check the whole allocation, including the bitmap and unowned tail."""
     bitmap_size = (len(data) - 9) // (8 * size + 1) + 1
     if struct.unpack_from("<IHH", data) != (FDCM_ID, bitmap_size, size):
         raise ValueError(f"Missing production {label}")
@@ -537,11 +555,10 @@ def _fdcm_record(data: bytes, size: int, label: str) -> bytes:
         or data.count(b"\xff", end) != len(data) - end
     ):
         raise ValueError(f"Invalid {label} journal")
-    return data[end - size : end]
+    return [data[i : i + size] for i in range(8 + bitmap_size, end, size)]
 
 
-def _runtime_record(data: bytes) -> bytes:
-    record = _fdcm_record(data, 64, "runtime state")
+def _check_runtime(record: bytes) -> None:
     if (
         struct.unpack_from("<II", record) != (0x48535354, 1)
         or zlib.crc32(record[:56]) != struct.unpack_from("<I", record, 56)[0]
@@ -549,6 +566,11 @@ def _runtime_record(data: bytes) -> bytes:
         or record[53] > 2
     ):
         raise ValueError("Invalid production confirmation record")
+
+
+def _runtime_record(data: bytes) -> bytes:
+    record = _fdcm_records(data, 64, "runtime state")[-1]
+    _check_runtime(record)
     return record
 
 
@@ -558,30 +580,175 @@ def _guard_id(data: bytes) -> str:
     return hashlib.sha256(data[:70] + data[168:172]).hexdigest()
 
 
-def check_guarded_store(device: XR872Flasher) -> str:
-    """Only a CRC-valid guarded installation may carry settings through promotion."""
-    data = _read(device, STORE, STORE_END - STORE)
+def _valid_guarded_url(url: bytes) -> bool:
+    match = re.fullmatch(rb"http://([0-9.]+)(?::([1-9][0-9]{0,4}))?/hokku/screen/", url)
+    if not match or int(match[2] or b"80") > 65535:
+        return False
+    try:
+        a, b, _, _ = ipaddress.IPv4Address(match[1].decode("ascii")).packed
+    except ipaddress.AddressValueError:
+        return False
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
+def _validate_guarded_store(data: bytes) -> None:
+    """Mirror join_record.h, f13_url.h and guarded.c's installed DAILY mode."""
     if (
-        data[:5] != b"F13J\x01"
+        len(data) != STORE_END - STORE
+        or data[:5] != b"F13J\x01"
         or zlib.crc32(data[:168]) != struct.unpack_from("<I", data, 168)[0]
+        or not _valid_guarded_url(data[6 : 6 + data[5]])
+        or not 1 <= data[70] <= 32
+        or not 8 <= data[71] <= 63
+        or any(
+            b"\0" in field[:n] or any(field[n:])
+            for field, n in (
+                (data[6:70], data[5]),
+                (data[72:104], data[70]),
+                (data[104:168], data[71]),
+            )
+        )
         or data[172:SEC] != BLANK[172:]
-        or data[SEC : SEC + 4] != struct.pack("<I", 0xF13504FB)
+        or data[SEC : SEC + 4] != DAILY
         or data.count(b"\xff", SEC + 4) != len(data) - SEC - 4
     ):
-        raise ValueError("Expected the guarded installation's settings and otherwise erased store")
-    return _guard_id(data)
+        raise ValueError(
+            "Expected intact guarded credentials, DAILY mode and otherwise erased store"
+        )
 
 
-def _check_production_store(device: XR872Flasher, state: dict) -> None:
-    """Reactivation only: recognize firmware-owned records without mutating them."""
-    data = _read(device, STORE, STORE_END - STORE)
+def _guarded_snapshot(folder: Path, state: dict) -> bytes:
+    snapshot = state.get("guarded_backup")
+    if not snapshot or not snapshot.get("store"):
+        raise ValueError("Missing journalled guarded snapshot")
+    data = (folder / GUARDED_STORE).read_bytes()
+    require_artifact(data, snapshot["store"])
+    _validate_guarded_store(data)
+    if _guard_id(data) != state.get("guard_id"):
+        raise ValueError("Guarded settings do not match this promotion")
+    return data
+
+
+def _discard_snapshots(folder: Path) -> None:
+    for name in (GUARDED_IMAGE, GUARDED_STORE, PRODUCTION_IMAGE):
+        (folder / name).unlink(missing_ok=True)
+
+
+def _guarded_installation(state: dict, image: bytes) -> None:
+    """Older guarded journals predate `activated`; never infer ownership from flash alone."""
+    stage = state["stage"]
+    count = len(_chain(image)) // SEC
+    if (
+        not stage
+        or not stage.get("guarded")
+        or not stage["trial"]
+        or not state["production"]
+        or state.get("activated", stage["image"]) != stage["image"]
+        or stage["image"] != hashlib.sha256(image).hexdigest()
+        or stage["sectors"] != count
+        or stage["done"] != list(range(count))
+        or state.get("paired")
+        or state.get("promoted")
+    ):
+        raise ValueError("Missing complete persistent guarded installation journal")
+
+
+def _partial_payload(data: bytes, expected: bytes) -> bool:
+    """Recognize an interrupted sequential program, not arbitrary extra records."""
+    if data == expected:
+        return True
+    n = next(i for i, byte in enumerate(data) if byte != expected[i])
+    return data[n] & expected[n] == expected[n] and data.count(b"\xff", n + 1) == len(data) - n - 1
+
+
+def _initial_config(guard: bytes) -> bytes:
+    """The only possible first config payload at STARTED (provision.c:persist)."""
+    return struct.pack(
+        "<II128s64sBB16s16s16s6x",
+        0x484B4347,
+        2,
+        guard[6:70],
+        b"bigme-f13",
+        1,
+        0,
+        b"",
+        b"",
+        b"255.255.255.0",
+    )
+
+
+def _check_migration_destinations(
+    sysinfo: bytes, config: bytes, original: bytes, marker: int
+) -> None:
+    """Only an in-flight import can redo a torn destination, never a replacement."""
+    # SDK sysinfo.h (236 bytes): sta starts at byte 12; length follows
+    # the SSID, and the SDK adds one more PSK terminator than F13J.
+    station = original[72:104] + original[70:71] + original[104:168] + b"\0"
+    # sysinfo_default(): DHCP, STA, no AP credentials and a fixed AP subnet.
+    # Only the six-byte chip MAC is not known from the guarded record.
+    netif = bytes(114) + bytes.fromhex("c0a83301 ffffff00 c0a83301")
+    started = marker == 0xFE
+    committed = marker == 0xFC
+    if marker not in (0xFF, 0xFE, 0xFC):
+        raise ValueError("Cannot restore skipped, retiring or retired credentials")
+    migrated = False
+    if sysinfo != BLANK:
+        records = _fdcm_records(sysinfo, 236, "sysinfo")
+        for record in records:
+            header = bytes(4) + b"\x01" + record[5:11] + b"\0"
+            default = header + bytes(98) + netif
+            migrated = record == header + station + netif
+            if record == default:
+                continue
+            # SDK saves defaults before import and during STARTED replay.
+            # The bitmap advances first, so even a successful replay may
+            # retain torn earlier generations. Only the last is live.
+            if marker == 0xFF or not (
+                migrated
+                or _partial_payload(record, header + station + netif)
+                or _partial_payload(record, default)
+            ):
+                raise ValueError("Unexpected or replaced production station")
+    if marker == 0xFF and config != BLANK:
+        raise ValueError("Unexpected data before guarded migration")
+    if committed and (not migrated or config == BLANK):
+        raise ValueError("Incomplete committed migration")
+    if config != BLANK:
+        if not migrated:
+            raise ValueError("Config without a matching migrated station")
+        initial = _initial_config(original)
+        if started:
+            # ROM FDCM writes header, then bitmap, then payload. A retry
+            # erases this sector; only bits from this one record may exist.
+            first = (struct.pack("<IHH", FDCM_ID, 2, 256) + b"\xfe\xff" + initial).ljust(
+                SEC, b"\xff"
+            )
+            if not _partial_payload(config, first):
+                raise ValueError("Unrecognised interrupted config migration")
+        else:
+            for cfg in _fdcm_records(config, 256, "config"):
+                # Firmware may accept a new screen name from the server.
+                name = cfg[136:200].rstrip(b"\0")
+                if (
+                    cfg[:136] != initial[:136]
+                    or cfg[200:] != initial[200:]
+                    or name.strip() != name
+                    or not re.fullmatch(rb"[a-zA-Z0-9 _.'()-]{1,63}", name)
+                ):
+                    raise ValueError("Unexpected or replaced production config")
+
+
+def _check_production_store(
+    data: bytes, state: dict, original: bytes | None = None, *, reverting: bool = False
+) -> None:
+    """Recognize firmware-owned records without mutating them."""
     guard = data[:SEC]
     runtime = data[SEC : 3 * SEC]
     sysinfo = data[3 * SEC : 4 * SEC]
     config = data[4 * SEC :]
     if state.get("promoted"):
-        # firmware/bigme_f13/provision.c: migration bit transitions, then
-        # optional retirement. A partially retired credential has no valid CRC.
+        # Explicit replacement retires the old fields monotonically. Even
+        # partial retirement permanently disqualifies this backup for return.
         marker = guard[0x100]
         if (
             _guard_id(guard) != state.get("guard_id")
@@ -596,17 +763,39 @@ def _check_production_store(device: XR872Flasher, state: dict) -> None:
             or (marker in (0xFC, 0xF8, 0xF0) and (config == BLANK or sysinfo == BLANK))
         ):
             raise ValueError("Unrecognised guarded migration or retirement")
+        if original is not None:
+            # This promotion started with both destinations known blank.
+            # SKIPPED implies another writer, not a torn import.
+            if marker == 0xFD or (marker in (0xFF, 0xFE) and runtime != original[SEC : 3 * SEC]):
+                raise ValueError("Unexpected data before migration committed")
+            if marker >= 0xFC and guard[:172] != original[:172]:
+                raise ValueError("Changed guarded credentials")
+            if marker == 0xF8 and not _consistent(original[70:168], guard[70:168]):
+                raise ValueError("Invalid partial credential retirement")
+            if reverting or marker in (0xFF, 0xFE, 0xFC):
+                _check_migration_destinations(sysinfo, config, original, marker)
+                # Both destinations have been checked above, including the
+                # tightly bounded torn payloads that STARTED can redo.
+                sysinfo = config = BLANK
     elif guard != BLANK:
         raise ValueError("Unexpected production data in the guarded sector")
     if runtime != BLANK * 2 and not (
-        state.get("promoted") and runtime == struct.pack("<I", 0xF13504FB).ljust(2 * SEC, b"\xff")
+        state.get("promoted") and runtime == DAILY.ljust(2 * SEC, b"\xff")
     ):
-        _runtime_record(runtime)
+        for record in _fdcm_records(runtime, 64, "runtime state"):
+            _check_runtime(record)
+            if reverting and (record[52] or record[53] == 1):
+                raise ValueError("Unexpected paired runtime state")
     if sysinfo != BLANK:
-        if _fdcm_record(sysinfo, 236, "sysinfo") == BLANK[:236]:
+        si = _fdcm_records(sysinfo, 236, "sysinfo")[-1]
+        if si[11] or si[44] > 32 or b"\0" in si[12 : 12 + si[44]]:
             raise ValueError("Incomplete production sysinfo")
+        if si[44] and (b"\0" in si[45:53] or b"\0" not in si[45:109]):
+            raise ValueError("Incomplete production station")
+        if original is not None and not si[44]:
+            raise ValueError("Missing replacement station")
     if config != BLANK:
-        cfg = _fdcm_record(config, 256, "config")
+        cfg = _fdcm_records(config, 256, "config")[-1]
         if (
             struct.unpack_from("<II", cfg) != (0x484B4347, 2)
             or cfg[200] > 1
@@ -692,7 +881,9 @@ def _report_journal(state: dict, report: Report) -> None:
     if state["production"]:
         report("Journal: a production image was activated; restore may clear the private store")
     if state.get("transition"):
-        report(f"Interrupted {state['transition']['op']}; resume only the pinned operation")
+        operation = state["transition"]["op"]
+        alternative = " or demote to the saved guarded build" if operation == "promote" else ""
+        report(f"Interrupted {operation}; resume the pinned operation{alternative}")
     elif state.get("paired"):
         report("A/B enabled: reconstruct factory slot 0 before attempting a stock return")
     if state["selector"] in ("writing-slot0", "writing-slot1", "writing-factory"):
@@ -844,10 +1035,15 @@ def activate(
     st = state["stage"]
     if st is None or st["image"] != digest:
         raise ValueError("This image is not the staged one: run stage first")
-    if len(st["done"]) != st["sectors"]:
-        raise ValueError(
-            f"Staging incomplete ({len(st['done'])}/{st['sectors']} sectors): run stage again"
-        )
+    chain = _chain(image)
+    count = len(chain) // SEC
+    if (
+        st["sectors"] != count
+        or st["done"] != list(range(count))
+        or st["trial"] != (mode != "production")
+        or bool(st.get("guarded")) != (mode == "guarded")
+    ):
+        raise ValueError(f"Staging incomplete ({len(st['done'])}/{count} sectors): run stage again")
     persistent = mode != "trial"
     if persistent and not production_from_stock and not dry_run:
         raise ValueError(
@@ -855,9 +1051,13 @@ def activate(
             "prove a trial image first"
         )
     proof = None if dry_run else recovery_proof(state, recovery)
-    selector = _identify(device, stock, report)
+    if load_backup(folder) != stock:
+        raise ValueError("Backup mismatch")
+    selector = _identify_owner(device, stock, report)
     _require_slot0(selector_kind(selector, stock))
-    chain = _chain(image)
+    store = b""
+    if persistent:
+        chain = chain.ljust(MAX_IMAGE - BL_SIZE, b"\xff")
     report(
         f"Verify: loader {BL_SIZE} B at 0x0, stock slot 0 {MAX_IMAGE - BL_SIZE} B at {BL_SIZE:#x}"
     )
@@ -872,18 +1072,27 @@ def activate(
             f"Production confirms itself and uses {STORE_END - STORE} B at {STORE:#x} "
             "for config, state and Wi-Fi."
         )
-    _verify_fallback(device, stock, report)
+    _compare(device, BL_SIZE, stock[BL_SIZE:MAX_IMAGE], "Stock slot 0", report)
+    prompt = f"activate-{mode}"
     if persistent:
-        reactivating = state["production"] and state.get("activated") == digest
-        if mode == "production" and reactivating:
-            _check_production_store(device, state)
+        store = _read(device, STORE, STORE_END - STORE)
+        if mode == "guarded" and state["production"]:
+            _guarded_installation(state, image)
+            _validate_guarded_store(store)
+            prompt = "reactivate-guarded"
+            report("Guarded DAILY intact. Cold boot to idle; repeat wakecheck and install.")
+        elif mode == "production" and state["production"] and state.get("activated") == digest:
+            original = _guarded_snapshot(folder, state) if state.get("guarded_backup") else None
+            _check_production_store(store, state, original)
         elif mode == "production" and state.get("promoted"):
-            if check_guarded_store(device) != state.get("guard_id"):
+            if store != _guarded_snapshot(folder, state):
                 raise ValueError("Guarded settings changed since promotion")
-        else:
-            _compare(device, STORE, stock[STORE:STORE_END], "Reserved production store", report)
+        elif store != stock[STORE:STORE_END]:
+            raise ValueError("Reserved production store differs from the factory backup")
     bad = _scan(device, SLOT1_APP, chain, "Candidate", report)
     if bad:
+        if persistent:
+            raise ValueError(f"Slot 1 differs from the staged image at {SLOT1_APP + bad[0]:#x}")
         if not dry_run and confirm("record-staging-mismatch"):
             st["done"] = sorted(set(st["done"]) - {pos // SEC for pos in bad})
             _save_state(folder, state)
@@ -895,9 +1104,11 @@ def activate(
         _fresh_contact(device, selector)
         report("Dry run: activation checks passed; no recovery proof recorded or writes made.")
         return False
-    if not confirm(proof) or not confirm(f"activate-{mode}"):
+    if not confirm(proof) or not confirm(prompt):
         return False
-    _fresh_contact(device, selector)
+    _recheck_owner(device, stock, selector, report)
+    if persistent and _read(device, STORE, STORE_END - STORE) != store:
+        raise ValueError("Private settings changed during activation")
     state["selector"] = "writing-slot1"
     state["production"] = state["production"] or persistent
     if persistent:
@@ -1037,10 +1248,13 @@ def _finish_restore(folder: Path, state: dict) -> None:
     state.pop("promoted", None)
     state.pop("activated", None)
     state.pop("guard_id", None)
+    snapshots = state.pop("guarded_backup", None)
     state.pop("repair", None)
     state.pop("paired", None)
     _save_state(folder, state)
     (folder / STAGED_NAME).unlink(missing_ok=True)
+    if snapshots:
+        _discard_snapshots(folder)
 
 
 # ── Entering BROM ────────────────────────────────────────────────────────────

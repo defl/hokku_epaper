@@ -573,6 +573,62 @@ def production(device, folder, stock, image):
     )
 
 
+def migration(d, marker=0xFC):
+    """Real migration ABI, including SDK defaults written before STARTED."""
+    guard = d.data[b.STORE : b.STORE + b.SEC]
+    d.data[b.STORE + 0x100] = marker
+    if marker in (0xF8, 0xF0):
+        n = 98 if marker == 0xF0 else 15
+        d.data[b.STORE + 70 : b.STORE + 70 + n] = bytes(n)
+    defaults = bytearray(236)
+    defaults[4:11] = bytes.fromhex("01 04 02 03 04 05 06")
+    defaults[224:236] = bytes.fromhex("c0a83301 ffffff00 c0a83301")
+    si = bytearray(defaults)
+    si[12:15] = b"net"
+    si[44:53] = b"\x03abcdefgh"
+    journal = bytearray(fdcm(defaults, b.SEC))
+    journal[8] = 0xFC
+    journal[247:483] = si
+    cfg = bytearray(256)
+    struct.pack_into("<II", cfg, 0, 0x484B4347, 2)
+    cfg[8:72] = guard[6:70]
+    cfg[136:145] = b"bigme-f13"
+    cfg[200] = 1
+    cfg[234:247] = b"255.255.255.0"
+    d.data[b.STORE + 3 * b.SEC : b.STORE + 4 * b.SEC] = journal
+    d.data[b.STORE + 4 * b.SEC : b.STORE_END] = fdcm(cfg, b.SEC)
+    if marker != 0xFE:
+        runtime(d, 1)
+
+
+def promoted(stock, tmp_path, *, migrated=False):
+    d, folder = installed_guarded(stock, tmp_path)
+    guarded = (folder / b.STAGED_NAME).read_bytes()
+    original = bytes(d.data)
+    image = make_image(app_tail=b"production" * 800)
+    assert transition_to(d, folder, stock, image, "promote")
+    if migrated:
+        assert production(d, folder, stock, image)
+        migration(d)
+        assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    d.changes.clear()
+    return d, folder, guarded, image, original
+
+
+def demote(d, folder, stock, guarded, confirm=YES, **kwargs):
+    return transition.demote(
+        d,
+        folder,
+        stock,
+        guarded,
+        sha(guarded),
+        confirm=confirm,
+        recovery="catch",
+        report=QUIET,
+        **kwargs,
+    )
+
+
 def paired(stock, tmp_path):
     image = make_image(app_tail=b"enrolled")
     d, folder = staged(stock, tmp_path, image)
@@ -590,14 +646,7 @@ def test_reactivation_requires_exact_digest_and_recognized_migrated_store(stock,
     image = make_image(app_tail=b"production")
     assert transition_to(d, folder, stock, image, "promote")
     assert production(d, folder, stock, image)
-    runtime(d, 1)
-    d.data[b.STORE + 0x100] = marker
-    if marker in (0xF8, 0xF0):
-        n = 98 if marker == 0xF0 else 15
-        d.data[b.STORE + 70 : b.STORE + 70 + n] = bytes(n)
-    cfg = struct.pack("<II", 0x484B4347, 2) + b"http://192.168.1.2/hokku/screen/"
-    d.data[b.STORE + 3 * b.SEC : b.STORE + 4 * b.SEC] = fdcm(bytes(236), b.SEC)
-    d.data[b.STORE + 4 * b.SEC : b.STORE_END] = fdcm(cfg.ljust(256, b"\0"), b.SEC)
+    migration(d, marker)
     assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
     before = bytes(d.data[b.STORE : b.STORE_END])
     d.changes.clear()
@@ -611,6 +660,354 @@ def test_reactivation_requires_exact_digest_and_recognized_migrated_store(stock,
     assert not d.changes
     assert production(d, folder, stock, image)
     assert d.data[b.STORE : b.STORE_END] == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_guarded_reactivation_needs_persistent_journal_and_exact_daily(stock, tmp_path, legacy):
+    d, folder = installed_guarded(stock, tmp_path)
+    guarded = (folder / b.STAGED_NAME).read_bytes()
+    before = bytes(d.data)
+    state = b.load_state(folder, stock)
+    if legacy:
+        state.pop("activated")
+        b._save_state(folder, state)
+    for pos in (
+        b.SYSINFO_ADDR + 900,
+        b.SLOT1_APP + transition.APP_SIZE - 1,
+        b.STORE + 104,
+        b.STORE + 0x100,
+        b.STORE + b.SEC,
+        b.STORE_END - 1,
+    ):
+        d.data[pos] ^= 1
+        with pytest.raises(ValueError):
+            production(d, folder, stock, guarded)
+        d.data[pos] ^= 1
+    for key, value in (("activated", "0" * 64), ("production", False), ("recovery", [])):
+        b._save_state(folder, {**state, key: value})
+        with pytest.raises(ValueError):
+            production(d, folder, stock, guarded)
+    b._save_state(folder, state)
+    prompts = []
+
+    def activate(answer):
+        return b.activate(
+            d,
+            folder,
+            stock,
+            guarded,
+            sha(guarded),
+            recovery="catch",
+            production_from_stock=True,
+            confirm=lambda text: prompts.append(text) or (answer or text == "recovery-proven"),
+            report=QUIET,
+        )
+
+    assert not activate(False)
+    assert prompts == ["recovery-proven", "reactivate-guarded"]
+    assert not d.changes
+    assert activate(True)
+    assert d.data[: b.OTA_ADDR] == before[: b.OTA_ADDR]
+    assert d.data[b.SLOT1_APP :] == before[b.SLOT1_APP :]
+    assert d.data[b.OTA_ADDR : b.SLOT1_APP] == SLOT1_FACTORY
+
+
+def test_confirmation_cannot_swap_the_device_or_private_data(stock, tmp_path):
+    d, folder, guarded, image, _ = promoted(stock, tmp_path)
+
+    def swap(prompt):
+        if prompt != "recovery-proven":
+            d.data[b.SYSINFO_ADDR] ^= 1
+        return True
+
+    with pytest.raises(ValueError, match="identity"):
+        demote(d, folder, stock, guarded, confirm=swap)
+    d.data[b.SYSINFO_ADDR] ^= 1
+    with pytest.raises(ValueError, match="identity"):
+        b.activate(
+            d,
+            folder,
+            stock,
+            image,
+            sha(image),
+            recovery="catch",
+            production_from_stock=True,
+            confirm=swap,
+            report=QUIET,
+        )
+    d.data[b.SYSINFO_ADDR] ^= 1
+
+    def change_store(prompt):
+        if prompt != "recovery-proven":
+            d.data[b.STORE + 0x100] = 0xF0
+        return True
+
+    with pytest.raises(ValueError, match="settings changed"):
+        demote(d, folder, stock, guarded, confirm=change_store)
+    assert not d.changes
+
+
+def test_guarded_crc_is_not_enough_to_authorize_a_snapshot(stock, tmp_path):
+    d, folder = installed_guarded(stock, tmp_path)
+    candidate = make_image()
+    original = bytes(d.data[b.STORE : b.STORE_END])
+    for offset, value in ((70, 0), (71, 64), (6, 0), (77, 65), (0x100, 0xFE), (b.SEC, 1)):
+        d.data[b.STORE + offset] = value
+        struct.pack_into("<I", d.data, b.STORE + 168, zlib.crc32(d.data[b.STORE : b.STORE + 168]))
+        with pytest.raises(ValueError, match="DAILY"):
+            transition_to(d, folder, stock, candidate, "promote")
+        d.data[b.STORE : b.STORE_END] = original
+    assert not d.changes
+    assert not (folder / b.GUARDED_STORE).exists()
+
+
+@pytest.mark.parametrize("sector,cut", [(3, 247), (3, 300), (4, 8), (4, 23), (4, 200)])
+def test_started_redo_accepts_only_recognized_torn_migration(stock, tmp_path, sector, cut):
+    d, folder, guarded, image, _ = promoted(stock, tmp_path)
+    assert production(d, folder, stock, image)
+    migration(d, 0xFE)
+    start = b.STORE + sector * b.SEC + cut
+    d.data[start : b.STORE_END] = b"\xff" * (b.STORE_END - start)
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    before = bytes(d.data[b.STORE : b.STORE_END])
+    d.changes.clear()
+    for pos in (b.STORE + 0x100, b.STORE_END - 1, b.STORE + 3 * b.SEC + 1):
+        d.data[pos] ^= 2
+        with pytest.raises(ValueError):
+            production(d, folder, stock, image)
+        with pytest.raises(ValueError):
+            demote(d, folder, stock, guarded)
+        d.data[pos] ^= 2
+    assert not d.changes
+    assert not demote(d, folder, stock, guarded, dry_run=True)
+    assert production(d, folder, stock, image)
+    assert d.data[b.STORE : b.STORE_END] == before
+
+
+def test_migration_replay_may_append_defaults_after_torn_station(stock, tmp_path):
+    d, folder, guarded, _, _ = promoted(stock, tmp_path, migrated=True)
+    at = b.STORE + 3 * b.SEC
+    default = d.data[at + 11 : at + 247]
+    station = d.data[at + 247 : at + 483]
+    d.data[at + 8] = 0xE0
+    d.data[at + 247 : at + 1191] = station[:63].ljust(236, b"\xff") + default + default + station
+    d.data[at + 247 + 45] ^= 1
+    with pytest.raises(ValueError, match="station"):
+        demote(d, folder, stock, guarded)
+    assert not d.changes
+    d.data[at + 247 + 45] ^= 1
+    assert demote(d, folder, stock, guarded)
+
+
+def test_promotion_snapshots_before_mutation_and_reserve_can_veto(stock, tmp_path, monkeypatch):
+    d, folder = installed_guarded(stock, tmp_path)
+    guarded = (folder / b.STAGED_NAME).read_bytes()
+    candidate = make_image(app_tail=b"production" * 800)
+    store = bytes(d.data[b.STORE : b.STORE_END])
+    old = d.erase_flash
+
+    def erase(addr, etype=3):
+        journal = b.load_state(folder, stock)
+        assert journal["transition"]["pending"]
+        for name, data in (
+            (b.GUARDED_IMAGE, guarded),
+            (b.GUARDED_STORE, store),
+            (b.PRODUCTION_IMAGE, candidate),
+        ):
+            assert (folder / name).read_bytes() == data
+            assert (folder / name).stat().st_mode & 0o777 == 0o600
+        assert journal["guarded_backup"]["store"] == sha(store)
+        assert b"abcdefgh" not in (folder / b.STATE_NAME).read_bytes()
+        return old(addr, etype)
+
+    def reject(steps):
+        assert steps == 3
+        raise TimeoutError("reserve")
+
+    monkeypatch.setattr(d, "erase_flash", erase)
+    with pytest.raises(TimeoutError, match="reserve"):
+        transition.replace_inactive(
+            d,
+            folder,
+            stock,
+            candidate,
+            sha(candidate),
+            operation="promote",
+            confirm=YES,
+            recovery="catch",
+            report=QUIET,
+            reserve=reject,
+        )
+    assert not d.changes and not (folder / b.GUARDED_STORE).exists()
+    assert transition_to(d, folder, stock, candidate, "promote")
+    d.changes.clear()
+    with pytest.raises(TimeoutError, match="reserve"):
+        demote(d, folder, stock, guarded, reserve=reject)
+    assert not d.changes and not (folder / b.DEMOTE_SOURCE).exists()
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_demote_preserves_stock_and_requires_separate_guarded_activation(stock, tmp_path, migrated):
+    d, folder, guarded, image, original = promoted(stock, tmp_path, migrated=migrated)
+    before = bytes(d.data)
+    journal = (folder / b.STATE_NAME).read_bytes()
+    assert not demote(d, folder, stock, guarded, dry_run=True)
+    assert not demote(d, folder, stock, guarded, confirm=lambda s: s == "recovery-proven")
+    assert (folder / b.STATE_NAME).read_bytes() == journal and not d.changes
+    for pos in (b.BL_SIZE + 111, b.SYSINFO_ADDR + 123, b.SLOT1_APP + transition.APP_SIZE - 1):
+        d.data[pos] ^= 1
+        with pytest.raises(ValueError):
+            demote(d, folder, stock, guarded)
+        with pytest.raises(ValueError):
+            production(d, folder, stock, image)
+        d.data[pos] ^= 1
+    with pytest.raises(ValueError):
+        demote(d, folder, stock, make_image(trial=True, app_tail=b"HOKKU_GUARDED:1;other"))
+    assert not d.changes
+    prompts = []
+    steps = []
+    assert demote(
+        d, folder, stock, guarded, confirm=lambda s: prompts.append(s) or True, reserve=steps.append
+    )
+    assert prompts == ["recovery-proven", "restore-guarded-slot1-and-settings"]
+    assert steps == [7 if migrated else 3]
+    assert d.changes[0] == d.changes[-1] == b.SLOT1_APP
+    assert d.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+    assert d.data[b.SLOT1_APP :] == original[b.SLOT1_APP :]
+    assert (folder / b.STAGED_NAME).read_bytes() == guarded
+    assert not (folder / b.GUARDED_STORE).exists() and not (folder / b.DEMOTE_SOURCE).exists()
+    assert production(d, folder, stock, guarded)
+
+
+def test_demote_refuses_unowned_data_and_replaced_credentials(stock, tmp_path):
+    d, folder, guarded, _, _ = promoted(stock, tmp_path, migrated=True)
+    for marker in (0xFD, 0xF8, 0xF0):
+        migration(d, marker)
+        with pytest.raises(ValueError):
+            demote(d, folder, stock, guarded)
+        d.data[b.STORE : b.STORE + b.SEC] = (folder / b.GUARDED_STORE).read_bytes()[: b.SEC]
+    migration(d)
+    for pos in (
+        b.STORE + 0x101,
+        b.STORE + b.SEC + 52,
+        b.STORE + 3 * b.SEC + 247 + 45,  # alternate PSK before RETIRING became durable
+        b.STORE + 4 * b.SEC + 10 + 23,  # alternate URL
+        b.STORE_END - 1,
+    ):
+        d.data[pos] ^= 1
+        with pytest.raises(ValueError):
+            demote(d, folder, stock, guarded)
+        d.data[pos] ^= 1
+    state = b.load_state(folder, stock)
+    for key, value in (("paired", True), ("recovery", []), ("guarded_backup", None)):
+        b._save_state(folder, {**state, key: value})
+        with pytest.raises(ValueError):
+            demote(d, folder, stock, guarded)
+    b._save_state(folder, state)
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = SLOT1_FACTORY
+    with pytest.raises(ValueError, match="selected"):
+        demote(d, folder, stock, guarded)
+    d.data[b.OTA_ADDR : b.SLOT1_APP] = stock[b.OTA_ADDR : b.SLOT1_APP]
+    backup = folder / b.GUARDED_STORE
+    forged = bytearray(backup.read_bytes())
+    forged[104] ^= 1
+    struct.pack_into("<I", forged, 168, zlib.crc32(forged[:168]))
+    backup.write_bytes(forged)
+    with pytest.raises(ValueError, match="SHA-256"):
+        demote(d, folder, stock, guarded)
+    assert not d.changes
+
+
+@pytest.mark.parametrize("finish", ["promote", "reverse", "demote"])
+def test_transition_can_resume_after_staged_file_rename(stock, tmp_path, monkeypatch, finish):
+    d, folder = installed_guarded(stock, tmp_path)
+    guarded = (folder / b.STAGED_NAME).read_bytes()
+    before = bytes(d.data)
+    candidate = make_image(app_tail=b"production" * 800)
+    if finish == "demote":
+        assert transition_to(d, folder, stock, candidate, "promote")
+    save = b._save_state
+
+    def interrupt(path, state):
+        if not state.get("transition"):
+            raise OSError("lost before journal commit")
+        save(path, state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(b, "_save_state", interrupt)
+        with pytest.raises(OSError, match="journal commit"):
+            if finish == "demote":
+                demote(d, folder, stock, guarded)
+            else:
+                transition_to(d, folder, stock, candidate, "promote")
+    d.reconnect()
+    d.changes.clear()
+    if finish == "promote":
+        assert transition_to(d, folder, stock, candidate, "promote")
+        assert not d.changes
+        assert production(d, folder, stock, candidate)
+    else:
+        assert demote(d, folder, stock, guarded)
+        assert d.data == before
+        if finish == "demote":
+            assert not d.changes
+
+
+def test_no_guarded_return_snapshot_for_direct_production(stock, tmp_path):
+    candidate = make_image(app_tail=b"direct production")
+    d, folder = staged(stock, tmp_path, candidate)
+    prove(d, folder, stock)
+    assert production(d, folder, stock, candidate)
+    assert b.rescue_selector(d, folder, stock, confirm=YES, report=QUIET)
+    d.changes.clear()
+    with pytest.raises(ValueError, match="No matching"):
+        demote(d, folder, stock, make_image(trial=True, app_tail=b"HOKKU_GUARDED:1;"))
+    assert not d.changes and not (folder / b.GUARDED_STORE).exists()
+
+
+@pytest.mark.parametrize("op", ["promote", "demote"])
+@pytest.mark.parametrize("effect", ["none", "partial", "full"])
+def test_reverse_pending_sector_then_resume_every_mutation(stock, tmp_path, op, effect):
+    if op == "promote":
+        d, folder = installed_guarded(stock, tmp_path)
+        guarded = (folder / b.STAGED_NAME).read_bytes()
+        image = make_image(app_tail=b"production" * 800)
+        original = bytes(d.data)
+    else:
+        d, folder, guarded, image, original = promoted(stock, tmp_path, migrated=True)
+    before = bytes(d.data)
+
+    def run(unit, path):
+        if op == "promote":
+            return transition_to(unit, path, stock, image, op)
+        return demote(unit, path, stock, guarded)
+
+    probe = Nor(before)
+    probe_folder = tmp_path / "probe"
+    shutil.copytree(folder, probe_folder)
+    assert run(probe, probe_folder)
+    for n, (kind, _) in enumerate(probe.log, 1):
+        if kind not in ("erase", "write"):
+            continue
+        work = tmp_path / f"run{n}"
+        shutil.copytree(folder, work)
+        unit = Nor(before, fail_at=n, effect=effect)
+        with pytest.raises(OSError):
+            run(unit, work)
+        assert unit.late_writes == 0
+        assert unit.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+        assert b.load_state(work, stock)["transition"]["pending"]
+        unit.reconnect()
+        unit.changes.clear()
+        unexpected = b.SLOT1_APP + transition.APP_SIZE - 1
+        unit.data[unexpected] = 0
+        with pytest.raises(ValueError, match="Unrecognised"):
+            demote(unit, work, stock, guarded)
+        unit.data[unexpected] = 255
+        assert not unit.changes
+        assert demote(unit, work, stock, guarded)
+        assert unit.data[: b.SLOT1_APP] == before[: b.SLOT1_APP]
+        assert unit.data[b.SLOT1_APP :] == original[b.SLOT1_APP :]
 
 
 @pytest.mark.parametrize("active", [0, 1])

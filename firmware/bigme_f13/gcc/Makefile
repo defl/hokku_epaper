@@ -39,3 +39,9 @@ $(error HOKKU_TRIAL must be 0 or 1, got '$(HOKKU_TRIAL)')
 endif
 
 include ../../common/xr872/hokku_xr872.mk
+
+ifeq ($(HOKKU_TRIAL),0)
+# platform_init_level1 otherwise starts WLAN before the application can
+# recover a torn station record. Trials deliberately have RAM-only sysinfo.
+LD_FLAGS += -Wl,--wrap,sysinfo_init
+endif

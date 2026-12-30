@@ -11,11 +11,23 @@
 #include "hokku_config.h"
 #include "f13_url.h"
 #include "join_record.h"
+#include "rescue.h"
 
 #if HOKKU_CFG_ADDR != 0x504000U || PRJCONF_SYSINFO_ADDR != 0x503000U || HOKKU_STATE_ADDR != 0x501000U
 #error "F13 migration requires dedicated config and sysinfo sectors outside F13J and both state sectors"
 #endif
 
+/* The guarded return tool compares these on-flash fields before restoring
+ * credentials. Production SDK layout, not the reduced host test fixture. */
+#if defined(__CONFIG_CPU_CM4F)
+_Static_assert(sizeof(struct sysinfo) == 236 &&
+               offsetof(struct sysinfo, wlan_mode) == 11 &&
+               offsetof(struct sysinfo, wlan_sta_param) == 12 &&
+               offsetof(struct sysinfo, wlan_sta_param.ssid_len) == 44 &&
+               offsetof(struct sysinfo, wlan_sta_param.psk) == 45 &&
+               sizeof(((struct sysinfo *)0)->wlan_sta_param.psk) == 65,
+               "update guarded return checks for changed SDK sysinfo");
+#endif
 /* One byte in the next NOR page, outside the 1.2.5 record and its checksum.
  * Each transition programs just one bit. No erase of this sector, ever.
  * STARTED owns an initially empty destination until both readbacks succeed:
@@ -151,7 +163,9 @@ static int migrate(struct sysinfo *si, uint8_t stage, guarded_record_t *record)
             flash_erase(0, HOKKU_CFG_ADDR, GUARD_SECTOR) != 0 || config_blank() != 1)
             return -1;
     }
-    if (si->wlan_mode != WLAN_MODE_STA && sysinfo_default() != 0)
+    /* FDCM can point at a partially programmed record whose leading
+     * wlan_mode is intact. Rebuild all defaults on a migration retry. */
+    if ((stage == STARTED || si->wlan_mode != WLAN_MODE_STA) && sysinfo_default() != 0)
         return -1;
     hokku_config_load();
     if (persist(si, record->fields, record->url) != 0)
@@ -159,7 +173,7 @@ static int migrate(struct sysinfo *si, uint8_t stage, guarded_record_t *record)
     return mark(STARTED, COMMITTED);
 }
 
-int f13_provision_prepare(void)
+static int f13_provision_prepare(void)
 {
     struct sysinfo *si = sysinfo_get();
     uint8_t stage;
@@ -185,6 +199,26 @@ int f13_provision_prepare(void)
                           memchr(sta->psk, 0, 8) || !memchr(sta->psk, 0, 64)))
         join_wipe(sta, sizeof(*sta));
     return 0;
+}
+
+/* The SDK ignores sysinfo_init's return value and immediately consumes
+ * wlan_mode. A failed import must not fall through to net_sys_start. */
+extern int __real_sysinfo_init(void);
+static int prepared;
+
+int __wrap_sysinfo_init(void)
+{
+    prepared = 0;
+    if (__real_sysinfo_init() != 0 || f13_provision_prepare() != 0 ||
+        sysinfo_get()->wlan_mode != WLAN_MODE_STA)
+        hokku_rescue_enter_brom();
+    prepared = 1;
+    return 0;
+}
+
+int f13_provision_ready(void)
+{
+    return prepared;
 }
 
 static void provision_reply(const char *text)

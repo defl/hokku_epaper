@@ -8,7 +8,6 @@
 #include "frame_proto.h"
 #include "image/flash.h"
 #include "image_marker.h"
-#include "state.h"
 
 #define BL_SIZE      0x8000U
 #define IMAGE_LIMIT  0x17f000U  /* image-relative, including the common loader */
@@ -99,7 +98,8 @@ static int same_section(uint32_t offset, uint32_t left)
 
 /* Offset zero is the physical loader even for slot 1. Subsequent offsets
  * include that loader in the logical image, as in the ROM's IMG_SEC_ADDR. */
-static int check_chain(const image_ota_param_t *iop, image_seq_t seq, int allow_factory, int compare)
+static f13_slot_kind_t check_chain(const image_ota_param_t *iop, image_seq_t seq,
+                                   int allow_factory, int compare)
 {
     static const uint32_t ids[] = {
         IMAGE_BOOT_ID, IMAGE_APP_ID, IMAGE_APP_XIP_ID, IMAGE_APP_PSRAM_ID,
@@ -148,10 +148,14 @@ static int check_chain(const image_ota_param_t *iop, image_seq_t seq, int allow_
             return 0;
         off = h.next_addr;
     }
-    return image_check_sections(seq) == IMAGE_VALID;
+    if (image_check_sections(seq) != IMAGE_VALID)
+        return F13_SLOT_INVALID;
+    /* Classify from the validated chain. A second, failed header read must
+     * never turn a factory fallback into an apparent production peer. */
+    return factory ? F13_SLOT_FACTORY : F13_SLOT_PRODUCTION;
 }
 
-int f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int allow_factory)
+f13_slot_kind_t f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int allow_factory)
 {
     return check_chain(iop, seq, allow_factory, 0);
 }
@@ -161,14 +165,7 @@ int f13_same_application(const image_ota_param_t *iop)
     return check_chain(iop, 0, 0, 1);
 }
 
-int f13_factory_slot(const image_ota_param_t *iop)
-{
-    section_header_t h;
-    return known_layout(iop) && flash_read(0, BL_SIZE, &h, sizeof(h)) == sizeof(h) &&
-           image_check_header(&h) == IMAGE_VALID && h.id == IMAGE_APP_ID && h.next_addr == STOCK_XIP;
-}
-
-int f13_peer_trusted(image_seq_t peer)
+int f13_read_confirmation(hokku_state_t *rec)
 {
     /* SDK FDCM: 8-byte header, 16-byte bitmap, 127 complete 64-byte
      * records. Never let a corrupt on-flash length size or position a read. */
@@ -177,12 +174,10 @@ int f13_peer_trusted(image_seq_t peer)
         uint16_t bitmap_size, record_size;
         uint8_t bitmap[16];
     } journal;
-    hokku_state_t rec;
-    _Static_assert(sizeof(journal) == 24 && sizeof(rec) == 64, "F13 state journal layout");
-    if (peer >= IMAGE_SEQ_NUM ||
-        flash_read(0, HOKKU_STATE_ADDR, &journal, sizeof(journal)) != sizeof(journal) ||
+    _Static_assert(sizeof(journal) == 24 && sizeof(*rec) == 64, "F13 state journal layout");
+    if (flash_read(0, HOKKU_STATE_ADDR, &journal, sizeof(journal)) != sizeof(journal) ||
         journal.id != 0xa55a5aa5 || journal.bitmap_size != sizeof(journal.bitmap) ||
-        journal.record_size != sizeof(rec))
+        journal.record_size != sizeof(*rec))
         return 0;
     unsigned used = 0;
     for (unsigned i = 0; i < 128; ++i) {
@@ -193,12 +188,11 @@ int f13_peer_trusted(image_seq_t peer)
     }
     if (!used || used > 127)
         return 0;
-    uint32_t addr = HOKKU_STATE_ADDR + sizeof(journal) + (used - 1) * sizeof(rec);
-    return flash_read(0, addr, &rec, sizeof(rec)) == sizeof(rec) &&
-           rec.magic == HOKKU_STATE_MAGIC && rec.version == HOKKU_STATE_VERSION &&
-           rec.crc == frame_proto_crc32(0, (const uint8_t *)&rec, offsetof(hokku_state_t, crc)) &&
-           rec.confirmed_slot && rec.confirmed_slot <= IMAGE_SEQ_NUM &&
-           rec.ota_pending <= IMAGE_SEQ_NUM && rec.ota_pending != rec.confirmed_slot &&
-           rec.ota_pending != peer + 1;
+    uint32_t addr = HOKKU_STATE_ADDR + sizeof(journal) + (used - 1) * sizeof(*rec);
+    return flash_read(0, addr, rec, sizeof(*rec)) == sizeof(*rec) &&
+           rec->magic == HOKKU_STATE_MAGIC && rec->version == HOKKU_STATE_VERSION &&
+           rec->crc == frame_proto_crc32(0, (const uint8_t *)rec, offsetof(hokku_state_t, crc)) &&
+           rec->confirmed_slot && rec->confirmed_slot <= IMAGE_SEQ_NUM &&
+           rec->ota_pending <= IMAGE_SEQ_NUM && rec->ota_pending != rec->confirmed_slot;
 }
 #endif

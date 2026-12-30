@@ -14,14 +14,13 @@
 // NOT measured.
 #define HOKKU_RESCUE_WINDOW_COLD_MS  3000U
 #define HOKKU_RESCUE_WINDOW_WAKE_MS   150U
-// Trials and the guarded build always use the long window, including when
-// testing timer wakes: the window opens before the flash is even
-// initialised, closer to power-up than a production image's, so it gets more
-// room for the CH340 to enumerate and the host to open the port. Its 16 s
-// watchdog leaves the rest of level0 and the SDK init ample time.
+// F13 production also uses this longer window on cold boots, and WAKE_MS
+// after hibernation. Trials and guarded use it even on timer wakes.
+// All F13 windows run inside the 16 s watchdog, before flash init.
 #define HOKKU_RESCUE_WINDOW_TRIAL_MS 5000U
 
-// Which window this boot gets: hibernation_wake comes from the SDK's decoded
+// Default window policy (F13 overrides the cold duration in level0).
+// hibernation_wake comes from the SDK's decoded
 // startup state (SysGetStartupState() == SYS_HIBERNATION). The raw PRCM boot
 // argument is useless here: SystemInit() decodes it and clears it before main().
 static inline uint32_t hokku_rescue_window_ms(bool hibernation_wake)

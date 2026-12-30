@@ -156,7 +156,7 @@ for dir in common/all/test common/xr872/test bigme_f7/test/host bigme_f13/test/h
     cmake --build "firmware/$dir/build" &&
     ctest --test-dir "firmware/$dir/build" --output-on-failure || exit 1
 done
-pytest python/tests/test_{bigme_f13_display,bigme_f13_firmware,f13_bootstrap,xr872_identity,xr872_transport}.py
+pytest python/tests/test_{bigme_f13_display,bigme_f13_firmware,f13_bootstrap,f13_link,xr872_identity,xr872_transport}.py
 pytest tools/tests/test_send_frame.py
 ```
 
@@ -178,20 +178,18 @@ the F7 percentage curve is not calibrated for this cell.
   station connected. Confirm a new dashboard check-in, not a retained image.
   Settings are not encrypted. An explicit replacement retires old guarded
   credential fields, but historical SDK records may remain until erased.
-- An existing guarded installation must first restart into verified factory
-  firmware. `promote` requires its original backup pair, journal, exact
-  staged guarded image and intact v1 settings. It replaces only slot 1;
-  use a separate `activate --production-from-stock` session afterward.
-  Production imports the guarded record without typing credentials again.
-  The first boot may update the private settings, perform network requests,
-  power the panel and change the boot journal. Do not activate unattended.
-- A pending image keeps the other slot selected until a complete successful
-  refresh or a scheduled 404/503 KEEP. Failed first contact gets three
-  attempts five seconds apart. Check `status` for the selected and running
-  slot, confirmation and OTA eligibility. Reboot and exercise early rescue
-  before treating the image as a fallback. A cold boot resumes service;
-  it no longer holds at the guarded console. `interactive on` pauses normal
-  polling on USB. Change network or power settings with `cfg` and `cfg save`.
+- First read [USB qualification and guarded return](#usb-qualification-and-guarded-return).
+  Switching an installed guarded frame to factory firmware **stops its photo
+  schedule**. A return to Hokku needs another selector write, even if you
+  decide not to proceed. Never interrupt a working installation just to
+  see whether the installer will accept the recovery evidence.
+- Before activation have a rendered portrait image ready. A first installation
+  with factory fallback must display a complete image to confirm. A scheduled
+  404/503 KEEP is not a panel test. Inspect the actual glass, `status`, the
+  confirmed slot and OTA eligibility. Verify station identity, USB detection,
+  battery readings and a timed refresh before relying on unattended operation.
+  `interactive on` pauses normal USB polling, not the first confirmation fetch.
+  Change network or power settings with `cfg` and `cfg save`.
 - Production gives a pending cold boot one minute for setup before its first
   fetch. A busy console refuses `upgrade`; retry `status` until it reports
   `upgrade=ready`. The early rescue hatch is separate. For direct USB display,
@@ -218,10 +216,47 @@ selector is torn, first use `select-zero` or `select-one` for the confirmed
 image. Never select a rejected image. If confirmation cannot be established,
 stop and preserve both slots and the original backup.
 
-For all local transitions supply `--backup`, `--port`, `--image` and its
-`--sha256`. Start without `--write`; use the exact same inputs to resume
-an interrupted operation. Use `--fast` only after proving an error-free
-read at 921600 baud. A changed baud rate resets on a power cycle.
+### USB qualification and guarded return
+
+Keep a protected copy of the original backups, private journal and both
+pinned images off the bench computer. **The guarded snapshot contains
+unencrypted network credentials.** Keep the whole directory private. Do
+not move it to the server or post it in an issue.
+
+1. Prove independent recovery twice. If that is not possible, stay on the
+   working firmware. A fast link, a software reboot and a matching backup
+   are **not** recovery evidence.
+2. With a charged frame on confirmed factory 2.2.8, run
+   `python tools/f13_setup.py link-check --fast --port "$PORT" --backup "$BACKUP"`.
+   Repeat from a second fresh stock boot on the same host and port. Each
+   session reads the full 8 MiB twice at 921600 baud and checks protected
+   ranges against the original dump. All four reads must match. The result
+   expires 24 hours after the first check. Power cycling restores 115200.
+3. For all transitions supply `--backup`, `--port`, `--image` and its
+   `--sha256`. Start without `--write`. Persistent activation, `promote`
+   and `demote` writes require `--fast` and a fresh `--entry stock` session.
+   The 240-second session limit includes entry, verification and prompts.
+   There is a separate operation budget (`--budget`). Stop on any lost
+   reply. Inspect the actual flash in a new session before resuming.
+4. `promote` requires the complete guarded journal, exact staged image
+   and intact DAILY settings. It saves the guarded image and settings
+   before invalidating the slot 1 header. It does not select the new image.
+   In a separate session verify the full candidate and use `activate
+   --production-from-stock` only with approval for boot selection,
+   migration, network activity and display power. The app imports the
+   guarded settings before starting WLAN. Try the early rescue hatch first,
+   then check the selector, use `rescue-selector` if necessary and prove
+   stock boots. An unsuccessful catch may let the whole application run.
+5. To abandon a captured promotion, even an interrupted one, return to
+   verified factory slot 0. Use `demote` with the **original guarded image**
+   and its hash, not the candidate. It restores slot 1 and its saved
+   settings, not the selector. It is not a way to resurrect credentials
+   after replacement, remove pairing or reconstruct a missing snapshot.
+   Resume an interrupted demotion with the same inputs. In a new session
+   use `activate --production-from-stock` on that exact guarded artifact.
+   A guarded cold boot stops at the console: verify factory selection,
+   then run `guard wakecheck` and `guard install` as above. `restore` is
+   different: it removes the installation and may erase its settings.
 
 ### Returning from A/B to factory firmware
 
@@ -261,6 +296,8 @@ original pair; don't reuse them with another frame.
 |---|---|
 | `inspect` | Verify the two copies and the factory layout. Supply `--image` with `--sha256` to check an exact build offline and see the staging range. |
 | `status` | Compare identifiers, read the live selector, slot 1 header and private store. Does not establish the integrity of the whole running image. |
+| `link-check` | Compare two complete reads at high baud. Requires `--fast` and fresh stock entry. Records only local evidence; repeat in a second session. |
+| `promote` / `demote` | Replace the inactive guarded image or return to the captured installation. See [USB qualification and guarded return](#usb-qualification-and-guarded-return). |
 | `stage` | Slot 1 only. Journal the sectors before programming, read each back, leave the SRAM header block until last. A time-budget stop is **not** a completed stage. Check status in a new session before resuming the identical image. |
 | `activate` | Separate decision and session. Recheck all of stock slot 0, the loader, the candidate and the selector. Only then replace the 4 KiB selector at `0x180000`. Production requires an additional gate; do not enable it for initial bring-up. |
 | `rescue-selector` | With an intact matching factory loader and slot 0, restore only the selector from the backup if it is blank, torn or points to slot 1. No effect if already pointing to stock. |

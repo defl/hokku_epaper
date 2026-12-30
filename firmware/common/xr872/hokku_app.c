@@ -115,11 +115,12 @@
  *                          or trial image is still refused, unmarked passes).
  *   HOKKU_CONFIRM_BY_TAG   an image confirms itself only once it is recorded as
  *                          confirmed (state.h confirmed_*): a USB-flashed image
- *                          stays pending like an OTA'd one until a fetch
- *                          reaches the server. The F7 confirms a USB-flashed
+ *                          stays pending until a successful fetch (with a
+ *                          displayed frame when falling back to stock).
+ *                          The F7 confirms a USB-flashed
  *                          image at the boot milestone.
- *   HOKKU_RESCUE_HATCH     platform_init_level0 opens the early UART rescue
- *                          hatch first, before the flash and image init, then
+ *   HOKKU_RESCUE_HATCH     platform_init_level0 arms ROM-on-reset and the
+ *                          watchdog, opens the hatch before flash init, then
  *                          checks their results, the exact boot header and
  *                          the boot cfg before writing it and reads it back
  *                          after (production: arms only on a verified
@@ -271,6 +272,8 @@ static int hokku_should_sleep(void);
 static int hokku_ab_ready(void);
 static volatile int g_console_ready;
 static int g_degraded;
+static int g_factory_fallback;
+static int g_boot_confirmed;  /* matching durable record, checked before XIP */
 #endif
 
 /* Build the compact X-Frame-State telemetry JSON (server parses ota/bat_mv/clk_now). */
@@ -341,11 +344,12 @@ static void hokku_screen_mac_str(char *out, size_t len)
  * image_cfg_t {seq, state}) names the slot the bootloader launches on EVERY
  * reset — power-on, watchdog, HAL_WDG_Reboot, and every hibernation wake, which
  * on this SoC is a full reboot through the bootloader. Each boot:
- *   level0  cfg -> the other slot, watchdog (16 s, the hardware max) started.
- *           Skipped when the other slot fails image_check_sections(); on the
- *           F13 also unless the boot header is the exact stock one and the
- *           cfg reads VERIFIED for this slot, and the watchdog starts only
- *           once the cfg reads back as the other slot.
+ *   level0  F7: cfg -> valid peer, then start watchdog (16 s).
+ *           F13: start watchdog with ROM-on-reset before the hatch. Require
+ *           exact layout, VERIFIED running slot and a trusted fallback;
+ *           clear ROM-on-reset only after reading back its selection.
+ *           Without a trusted peer, only the already confirmed build can
+ *           continue, with ROM-on-reset through the boot milestone.
  *   main()  boot milestone (XIP, SDK init, console up): watchdog stopped
  *           (hokku_rollback_boot_ok). A normally booted image points the cfg
  *           back at itself here (hokku_rollback_commit): it is confirmed.
@@ -353,14 +357,14 @@ static void hokku_screen_mac_str(char *out, size_t len)
  * at the other slot boots the other slot.
  *
  * An image an OTA just installed is NOT confirmed at the boot milestone: its cfg
- * stays on the previous slot until the first fetch that reaches the server
- * (common/all/ota_confirm.h). The state record (common/xr872/state.h) carries
+ * stays on the previous slot until a qualifying fetch (common/all/ota_confirm.h;
+ * F13 with factory fallback requires DISPLAY). The state record carries
  * the marker hokku_do_ota() set for it ("slot N, not confirmed"). Consequences:
  *   - the confirm-or-rollback decision completes in this first boot, before any
  *     hibernation: a hibernation wake while unconfirmed IS a rollback;
  *   - out of attempts -> HAL_WDG_Reboot() -> the previous slot boots;
  *   - a crash, a power cycle or power loss while unconfirmed -> the previous
- *     slot boots (the marker no longer matches the running slot and is dropped);
+ *     slot boots (F13 quarantines a pending peer; F7 drops its marker);
  *   - a crash before the milestone -> the watchdog, exactly as before.
  * The watchdog is stopped at the milestone either way: the confirm attempts run
  * minutes (WiFi, a 90 s HTTP timeout, a 30 s panel refresh), far past its 16 s.
@@ -371,9 +375,8 @@ static void hokku_screen_mac_str(char *out, size_t len)
  * (the F13) only an image already recorded as confirmed in its slot does; any
  * other image (a USB flash included) is pending exactly like an OTA'd one. A
  * trial image (HOKKU_TRIAL) is never confirmed: it runs from slot 1 only,
- * level0's verified write of slot 0 into the cfg is the only flash write it
- * makes, and level0 enters the ROM download mode rather than continue without
- * that readback ("Trial image" below).
+ * and level0 requires verified selection of slot 0 before XIP. Only the
+ * guarded variant can later schedule another trial boot.
  *
  * On the Bigme F7 target unit the candidate lives in slot 0 and the live OEM
  * firmware in slot 1, so g_boot_seq==0 and the rollback target is seq 1. The logic
@@ -450,19 +453,37 @@ static char g_msg[HOKKU_MSG_MAX];
 static int hokku_layout_known(const image_ota_param_t *iop);
 static int hokku_confirmed_here(const hokku_state_t *st);
 
-/* The SDK erases the other slot BEFORE opening the HTTP connection. A
- * verified selector alone says nothing about ownership of that slot. Only
- * a locally enrolled pair of F13 production applications may use OTA. */
-static int hokku_ab_ready(void)
+static AFTER_BOOT int f13_selected(image_seq_t seq)
+{
+    image_cfg_t cfg;
+    return image_get_cfg(&cfg) == 0 && cfg.state == IMAGE_STATE_VERIFIED && cfg.seq == seq;
+}
+
+/* A failed SDK write can mean its internal readback failed AFTER programming.
+ * Never reboot normally, or promise rollback, on the strength of RAM flags. */
+static void f13_fail_boot(void) __attribute__((noreturn));
+static AFTER_BOOT void f13_fail_boot(void)
+{
+    image_seq_t peer = (image_seq_t)(1 - g_boot_seq);
+    if (g_rollback_armed && f13_selected(peer)) {
+        hlog("hokku: rolling back to verified seq %d\n", (int)peer);
+        HAL_WDG_Reboot();
+    }
+    hokku_rescue_enter_brom();
+}
+
+/* A verified selector alone says nothing about ownership of the other
+ * slot. Only a locally enrolled pair of F13 applications may use OTA. */
+static AFTER_BOOT int hokku_ab_ready(void)
 {
     const image_ota_param_t *iop = image_get_ota_param();
-    image_cfg_t cfg;
     hokku_marker_verdict_t verdict;
-    if (g_degraded || g_ota_pending || g_rollback_armed || g_boot_seq >= IMAGE_SEQ_NUM ||
+    if (g_factory_fallback || g_degraded || g_ota_pending || g_rollback_armed ||
+        g_boot_seq >= IMAGE_SEQ_NUM ||
         !f13_url_valid(hokku_config_get()->server_url) ||
         !hokku_layout_known(iop) || iop->running_seq != g_boot_seq ||
         image_get_running_seq() != g_boot_seq || !hokku_confirmed_here(hokku_state_get()) ||
-        image_get_cfg(&cfg) != 0 || cfg.state != IMAGE_STATE_VERIFIED || cfg.seq != g_boot_seq)
+        !f13_selected(g_boot_seq))
         return 0;
     image_seq_t other = (image_seq_t)(1 - g_boot_seq);
     return hokku_image_check_target(iop, other, SCREEN_MODEL, true, &verdict) == 0 &&
@@ -473,6 +494,12 @@ static int hokku_ab_ready(void)
 /* Put a message on the glass, once the panel is up (common/all/messages.h). */
 static void hokku_show(const char *msg)
 {
+#if HOKKU_BIGME_F13
+    /* Text refresh has no success result. Do not drive a pending panel
+     * except through the checked frame path, even on missing WiFi. */
+    if (g_ota_pending)
+        return;
+#endif
     if (g_epd_ready)
         epd_show_text(msg);
 }
@@ -555,9 +582,8 @@ out:
  * Run an A/B OTA update: stream the server's firmware image into the INACTIVE
  * slot, flip the boot cfg to it, and reboot into it. On success this does NOT
  * return — it reboots, and the new image confirms itself or rolls back under the
- * shared policy (see "A/B try-boot rollback"). On ANY failure it returns with the
- * current image still active and the boot cfg unchanged (the half-written slot
- * is never booted).
+ * shared policy (see "A/B try-boot rollback"). On F13 a failed or ambiguous
+ * selector commit may return only if the running image is still selected.
  *
  * Safe because: (1) the rollback WDG was already stopped at the boot milestone,
  * so the multi-second download won't trip it; (2) each path validates the
@@ -667,9 +693,7 @@ static AFTER_BOOT void hokku_do_ota(const char *server_ver)
     if (ota_verify_image(OTA_VERIFY_NONE, NULL) != OTA_STATUS_OK) {
         hlog("hokku: OTA verify/commit failed\n");
 #if HOKKU_BIGME_F13
-        image_cfg_t live;
-        if (image_get_cfg(&live) != 0 || live.seq != g_boot_seq ||
-            live.state != IMAGE_STATE_VERIFIED)
+        if (!f13_selected(g_boot_seq))
             hokku_rescue_enter_brom();
 #else
         st->ota_pending = 0;
@@ -679,9 +703,7 @@ static AFTER_BOOT void hokku_do_ota(const char *server_ver)
         return;
     }
 #if HOKKU_BIGME_F13
-    image_cfg_t selected;
-    if (image_get_cfg(&selected) != 0 || selected.seq != upd ||
-        selected.state != IMAGE_STATE_VERIFIED) {
+    if (!f13_selected(upd)) {
         hlog("hokku: OTA selector uncertain; entering USB recovery\n");
         hokku_rescue_enter_brom();
     }
@@ -1130,17 +1152,14 @@ void hokku_rollback_commit(void);
 
 #if HOKKU_CONFIRM_BY_TAG
 /*
- * The identity of this exact image for the confirmed record (state.h): a
- * 16-bit hash of its version and build stamp. Two builds share it with odds of
- * 1 in 65536, and then the newer one merely confirms at the boot milestone,
- * still under the rollback watchdog, as every F7 image does.
+ * The state ABI uses a 16-bit version/build tag, not authentication.
+ * Called before XIP: both literals and frame_proto_crc32 must be in SRAM.
  */
 static uint16_t hokku_build_tag(void)
 {
-    const char *ts = HOKKU_BUILD_TS;
     uint32_t c = frame_proto_crc32(0, (const uint8_t *)FIRMWARE_VERSION,
                                    (uint32_t)(sizeof(FIRMWARE_VERSION) - 1));
-    c = frame_proto_crc32(c, (const uint8_t *)ts, (uint32_t)strlen(ts));
+    c = frame_proto_crc32(c, (const uint8_t *)HOKKU_BUILD_TS, sizeof(HOKKU_BUILD_TS) - 1);
     return (uint16_t)(c ^ (c >> 16));
 }
 
@@ -1155,19 +1174,20 @@ static int hokku_confirmed_here(const hokku_state_t *st)
 #endif
 
 /* Keep this image: point the boot cfg at our own slot and drop the marker. */
-static void hokku_ota_confirm(void)
+static AFTER_BOOT void hokku_ota_confirm(void)
 {
     hokku_state_t *st = hokku_state_get();
 
 #if HOKKU_PANEL_FRAME_API
     if (g_panel_fault) {
-        /* The server was reached, but the panel failed: not an image to keep.
-         * The cfg still names the previous slot; the next reset boots it. */
-        hlog("hokku: new firmware reached the server but the panel failed: not confirmed\n");
-        return;
+        hlog("hokku: panel failed; cannot confirm\n");
+        f13_fail_boot();
     }
+    if (!g_rollback_armed || !f13_selected(1 - g_boot_seq))
+        hokku_rescue_enter_brom();
 #endif
     hokku_rollback_commit();
+#if !HOKKU_BIGME_F13
     if (g_rollback_armed) {
         /* Could not repoint the cfg: the next reset rolls back. Better than
          * adopting an image we could not confirm. */
@@ -1175,6 +1195,7 @@ static void hokku_ota_confirm(void)
         return;
     }
     g_ota_pending = 0;
+#endif
     st->ota_pending = 0;
 #if HOKKU_CONFIRM_BY_TAG
     {
@@ -1186,40 +1207,62 @@ static void hokku_ota_confirm(void)
 #endif
     if (hokku_state_save() != 0) {
 #if HOKKU_CONFIRM_BY_TAG
+        /* The selector now names us, not the fallback. The state write
+         * may also have landed; do not retry, reboot normally or advertise
+         * confirmation without the independent state readback. */
         st->confirmed_slot = 0;
-#endif
+        hlog("hokku: confirmation record uncertain; entering USB recovery\n");
+        hokku_rescue_enter_brom();
+#else
         hlog("hokku: could not record the confirmation — the next boot asks again\n");
+#endif
     }
+#if HOKKU_BIGME_F13
+    g_ota_pending = 0;
+#endif
     hlog("hokku: new firmware reached the server: confirmed (seq %d)\n", (int)g_boot_seq);
 }
 
-static hokku_fetch_action_t ota_fetch(void *c)
+static AFTER_BOOT hokku_fetch_action_t ota_fetch(void *c)
 {
     (void)c;
     /* A panel failure is not a network outage. Don't repeat the drive. */
     if (g_panel_fault)
         return HOKKU_FETCH_BACKOFF;
-    return refresh_once();
+#if HOKKU_BIGME_F13
+    if (g_ota_pending && (!g_rollback_armed || !f13_selected(1 - g_boot_seq)))
+        hokku_rescue_enter_brom();
+#endif
+    hokku_fetch_action_t action = refresh_once();
+#if HOKKU_BIGME_F13
+    /* Stock-preserving installation must exercise the actual frame path.
+     * Treat KEEP as an unsuccessful attempt only for this decision. */
+    if (g_ota_pending && g_factory_fallback && action == HOKKU_FETCH_KEEP)
+        return HOKKU_FETCH_BACKOFF;
+#endif
+    return action;
 }
-static void ota_wait_s(void *c, unsigned s)
+static AFTER_BOOT void ota_wait_s(void *c, unsigned s)
 {
     (void)c;
     if (g_panel_fault)
         return;
-    hlog("hokku: new firmware: server not reached, trying again in %u s\n", s);
+    hlog("hokku: new firmware: confirmation pending, trying again in %u s\n", s);
     OS_MSleep(s * 1000U);
 }
 static void ota_confirm(void *c)  { (void)c; hokku_ota_confirm(); }
-static void ota_rollback(void *c)
+static AFTER_BOOT void ota_rollback(void *c)
 {
     (void)c;
+#if HOKKU_BIGME_F13
+    epd_sleep();
+    f13_fail_boot();
+#else
     hlog("hokku: new firmware never reached the server: rolling back to seq %d\n",
          (g_boot_seq + 1) % IMAGE_SEQ_NUM);
-#if HOKKU_PANEL_FRAME_API
-    epd_sleep();             /* nothing left powered on the panel across the reset */
-#endif
     OS_MSleep(200);          /* flush the log over UART */
     HAL_WDG_Reboot();        /* the cfg still names the previous slot */
+#endif
 }
 
 /* A boot's first fetch: under the confirm policy when this image is pending. */
@@ -1233,14 +1276,7 @@ static hokku_fetch_action_t hokku_first_fetch(void)
         .rollback = ota_rollback,
         .ctx      = NULL,
     };
-    hokku_fetch_action_t action = hokku_ota_first_fetch(&ops);
-#if HOKKU_BIGME_F13
-    /* A fetch may succeed but the panel or the selector commit can fail.
-     * Do not leave a pending image running indefinitely on USB. */
-    if (g_ota_pending && (action == HOKKU_FETCH_DISPLAY || action == HOKKU_FETCH_KEEP))
-        ota_rollback(NULL);
-#endif
-    return action;
+    return hokku_ota_first_fetch(&ops);
 }
 
 
@@ -1318,8 +1354,8 @@ static int hokku_wifi_saved(void)
 }
 
 /*
- * No WiFi saved: this screen cannot fetch, so it says so on the glass (the
- * shared "cannot read config" message) and waits for `wifi` on the console.
+ * No WiFi saved: wait for console provisioning. Pending F13 images leave
+ * the glass alone rather than drawing the shared "cannot read config" text.
  * Unlike the ESP32 boards it stays awake rather than sleeping: the console is
  * how this board is provisioned, and hibernation would close it. The grace
  * period leaves a flasher's provisioning, right after the first boot, alone.
@@ -1570,19 +1606,9 @@ static uint32_t hokku_xip_offset(uint32_t boot_seq)
  * no-boot brick class (a wrong XIP bias faults the moment the
  * first XIP instruction runs, which is after level0 returns).
  *
- * Ordering is deliberate and load-bearing:
- *   1. capture the slot we booted from (running_seq, set by image_init's cfg read)
- *   2. repoint the OTA cfg at the OTHER slot (known-good)  <-- MUST be before (3)
- *   3. start the watchdog (no feed until hokku_rollback_commit)
- * If a fault occurs between (2) and (3) there is no watchdog yet, but the cfg
- * already points at the good slot, so any later reset still rolls back. If we
- * armed the watchdog first, a fire in that window would reboot into the still-bad
- * cfg and crash-loop. image_set_cfg only persists IMAGE_STATE_VERIFIED and does a
- * write+readback (2 tries) internally; we arm the watchdog only if it succeeded.
- *
- * All callees are ROM functions (image_*, HAL_WDG_*), valid before XIP is up,
- * plus hokku_layout_known (this object, linked to SRAM); check_boot_placement.sh
- * verifies that on the linked image.
+ * F7 starts the watchdog after writing the selector. F13 starts it with
+ * ROM-on-reset before the hatch and keeps that flag until fallback selection
+ * is verified. check_boot_placement.sh checks the ROM/SRAM call tree.
  *
  * Either slot may be the one booted: the target is always the other one, so an
  * image in slot 0 falls back to slot 1 and an image in slot 1 to slot 0.
@@ -1631,7 +1657,8 @@ static void hokku_rollback_arm(void)
      * for, and only when it reads as VERIFIED for the slot we run from: the
      * SDK's image_init() falls back to seq 0 when it cannot read the cfg, and
      * a slot-1 image trusting that would take ITSELF for the fallback. */
-    if (g_boot_seq >= IMAGE_SEQ_NUM || !hokku_layout_known(image_get_ota_param())) {
+    const image_ota_param_t *iop = image_get_ota_param();
+    if (g_boot_seq >= IMAGE_SEQ_NUM || !hokku_layout_known(iop) || iop->running_seq != g_boot_seq) {
         hokku_rescue_enter_brom();
     }
     if (image_get_cfg(&cfg) != 0 || cfg.state != IMAGE_STATE_VERIFIED || cfg.seq != g_boot_seq) {
@@ -1639,32 +1666,35 @@ static void hokku_rollback_arm(void)
     }
 #endif
 
-    /* Only arm if the fallback slot actually holds a valid image. An OTA erases
-     * its target (the "other") slot UP FRONT, before downloading — so a failed or
-     * interrupted OTA can leave that slot blank. Repointing the boot cfg at a
-     * blank slot and arming the WDG would risk a reset INTO an unbootable slot
-     * (the exact "both slots dead" case). If the fallback isn't valid, skip the
-     * rollback this boot: run our own (booted) slot best-effort; USB BROM recovery
-     * remains the backstop. All callees here are ROM funcs, valid before XIP. */
 #if HOKKU_BIGME_F13
-    const image_ota_param_t *iop = image_get_ota_param();
-    if (!f13_valid_slot(iop, good, 1) ||
-        (!(good == 0 && f13_factory_slot(iop)) && !f13_peer_trusted(good) &&
+    hokku_state_t rec;
+    int recorded = f13_read_confirmation(&rec);
+    g_boot_confirmed = recorded && hokku_confirmed_here(&rec);
+    f13_slot_kind_t kind = f13_valid_slot(iop, good, 1);
+    g_factory_fallback = kind == F13_SLOT_FACTORY;
+    if (kind == F13_SLOT_INVALID ||
+        (!g_factory_fallback && (!recorded || rec.ota_pending == good + 1) &&
          !f13_same_application(iop))) {
+        /* An interrupted paired OTA can leave a blank or quarantined peer.
+         * A new build cannot use that exception to get as far as XIP or
+         * SDK init (which can itself write sysinfo). */
+        /* Only a journalled OTA can explain a missing peer. A confirmed
+         * stock-preserving installation must still validate OEM on every boot. */
+        if (!g_boot_confirmed || rec.ota_pending != good + 1)
+            hokku_rescue_enter_brom();
         g_degraded = 1;
-#else
-    if (image_check_sections(good) != IMAGE_VALID) {
-#endif
-        HOKKU_ARM_RESULT("not armed: no valid image in the other slot; boot cfg not written");
+        HOKKU_ARM_RESULT("not armed: no trusted peer; confirmed build only");
         return;
     }
+#else
+    if (image_check_sections(good) != IMAGE_VALID)
+        return;
+#endif
 
     cfg.seq   = good;
     cfg.state = IMAGE_STATE_VERIFIED;
     if (image_set_cfg(&cfg) != 0) {
-        /* Could not repoint the cfg (flash write/readback failed). Arming the
-         * watchdog now would crash-loop into our own (unproven) slot, so don't.
-         * We boot best-effort; USB BROM recovery remains the backstop. */
+        /* No proven fallback selection. F13 must not continue to XIP. */
 #if HOKKU_BIGME_F13
         hokku_rescue_enter_brom();
 #else
@@ -1688,7 +1718,7 @@ static void hokku_rollback_arm(void)
     HAL_WDG_Start();
 #endif
     g_rollback_armed = 1;
-    HOKKU_ARM_RESULT("armed: boot cfg read back VERIFIED for the other slot; watchdog running");
+    HOKKU_ARM_RESULT("armed: boot cfg read back VERIFIED for the other slot before XIP");
 }
 
 /*
@@ -1699,7 +1729,7 @@ static void hokku_rollback_arm(void)
  * brick class (no-boot) did not occur, which is exactly what the watchdog
  * guards against; functional faults past here are recoverable normally.
  */
-void hokku_rollback_commit(void)
+AFTER_BOOT void hokku_rollback_commit(void)
 {
     image_cfg_t cfg;
 
@@ -1709,29 +1739,30 @@ void hokku_rollback_commit(void)
     cfg.seq   = g_boot_seq;
     cfg.state = IMAGE_STATE_VERIFIED;
     if (image_set_cfg(&cfg) != 0) {
-        /* Leave the watchdog running: if we cannot commit, better to roll back
-         * to the known-good slot than to adopt an unconfirmed image. */
+#if HOKKU_BIGME_F13
+        f13_fail_boot();
+#else
         hlog("hokku: rollback COMMIT FAILED (set_cfg) — will roll back to seq %d\n",
                (g_boot_seq + 1) % IMAGE_SEQ_NUM);
         return;
+#endif
     }
 #if HOKKU_BIGME_F13
-    if (image_get_cfg(&cfg) != 0 || cfg.state != IMAGE_STATE_VERIFIED || cfg.seq != g_boot_seq)
+    if (!f13_selected(g_boot_seq))
         hokku_rescue_enter_brom();
 #endif
     HAL_WDG_Stop();
     g_rollback_armed = 0;
+#if !HOKKU_BIGME_F13
     hlog("hokku: boot confirmed healthy; running seq %d, rollback disarmed\n",
            g_boot_seq);
+#endif
 }
 
 /*
- * The boot milestone: called from main() right after platform_init() — XIP, the
- * SDK init and the console are up — and before the WiFi/EPD work, which can
- * exceed the 16 s rollback window. A normally booted image confirms itself here.
- * An image an OTA just installed (pending) only stops the watchdog: its cfg keeps
- * naming the previous slot until a fetch reaches the server. No-op on a unit
- * whose cfg was never repointed.
+ * Boot milestone: after SDK init (F13 also requires settings, observer and
+ * refresh task setup), before waiting for a fetch or driving the EPD. A
+ * pending image stops the watchdog but leaves the fallback selected.
  */
 static void hokku_rollback_boot_ok(int pending)
 {
@@ -1742,8 +1773,8 @@ static void hokku_rollback_boot_ok(int pending)
         return;
     }
     HAL_WDG_Stop();
-    hlog("hokku: new firmware in seq %d; seq %d stays selected until a fetch "
-         "reaches the server\n", (int)g_boot_seq, (g_boot_seq + 1) % IMAGE_SEQ_NUM);
+    hlog("hokku: new firmware in seq %d; seq %d stays selected until confirmation\n",
+         (int)g_boot_seq, (g_boot_seq + 1) % IMAGE_SEQ_NUM);
 }
 #endif /* !HOKKU_TRIAL */
 
@@ -1894,20 +1925,20 @@ static void hokku_b0_wdgtest(void)
  * unreadable included, selects slot 0 (and a slot that fails to load falls
  * back to slot 0 too, which this cannot see).
  */
-static void hokku_status_boot_cfg(void)
+static int hokku_status_boot_cfg(void)
 {
     image_cfg_t cfg;
     int sel;
 
     if (image_get_cfg(&cfg) != 0) {
-        printf("status: boot_cfg=unreadable (selects slot 0, %s)\n",
-               g_boot_seq == 0 ? "this image" : "the other slot");
-        return;
+        printf("status: boot_cfg=unreadable\n");
+        return -1;
     }
     sel = cfg.state == IMAGE_STATE_VERIFIED ? (int)cfg.seq : 0;
     printf("status: boot_cfg=seq %d %s (selects slot %d, %s)\n", (int)cfg.seq,
            cfg.state == IMAGE_STATE_VERIFIED ? "VERIFIED" : "NOT verified", sel,
            sel == (int)g_boot_seq ? "this image" : "the other slot");
+    return cfg.state == IMAGE_STATE_VERIFIED ? sel : -1;
 }
 #endif
 
@@ -1938,14 +1969,29 @@ void hokku_status_print(void)
  * it is confirmed, and how the panel is doing. Facts only, no secrets (no WiFi
  * credentials, no server URL).
  */
-void hokku_status_print(void)
+AFTER_BOOT void hokku_status_print(void)
 {
-    const hokku_state_t *st = hokku_state_get();
     const char *confirm;
-
+    printf("status: fw=%s model=%s image=%s %s\n", FIRMWARE_VERSION, SCREEN_MODEL,
+           hokku_target_marker, hokku_trial_marker);
 #if HOKKU_BIGME_F13
+    /* Don't even inspect the selector during SDK startup or a transfer.
+     * Keep the same lock through the entire snapshot. The setup tool reads
+     * only through confirm=, so upgrade readiness has to precede it. */
+    if (!g_console_ready || OS_MutexLock(&g_ota_lock, 0) != OS_OK) {
+        printf("status: upgrade=busy\nstatus: provision=busy\nstatus: ota=blocked\n");
+        return;
+    }
+    if (hokku_status_boot_cfg() != (g_rollback_armed ? 1 - g_boot_seq : g_boot_seq)) {
+        printf("status: upgrade=busy\nstatus: provision=busy\nstatus: ota=blocked\n");
+        OS_MutexUnlock(&g_ota_lock);
+        return;
+    }
+    printf("status: upgrade=ready\n");
     if (g_degraded)
         confirm = "degraded (no trusted fallback; USB repair required)";
+    else if (g_ota_pending && g_factory_fallback)
+        confirm = "pending (display required)";
     else
 #endif
     if (g_ota_pending)
@@ -1955,20 +2001,12 @@ void hokku_status_print(void)
     else
         confirm = "confirmed";
 
-    printf("status: fw=%s model=%s image=%s %s\n", FIRMWARE_VERSION, SCREEN_MODEL,
-           hokku_target_marker, hokku_trial_marker);
-#if HOKKU_BIGME_F13
-    int idle = g_console_ready && OS_MutexLock(&g_ota_lock, 0) == OS_OK;
-    printf("status: upgrade=%s\n", idle ? "ready" : "busy");
-    if (idle)
-        OS_MutexUnlock(&g_ota_lock);
-#endif
+    const hokku_state_t *st = hokku_state_get();
     printf("status: slot=%d rollback_armed=%d confirm=%s\n", (int)g_boot_seq,
            g_rollback_armed, confirm);
 #if HOKKU_RESCUE_HATCH
     printf("status: fallback=%s\n", g_arm_result);
-    hokku_status_boot_cfg();
-    printf("status: provision=%s\n", idle ? "ready" : "busy");
+    printf("status: provision=ready\n");
     printf("status: ota=%s\n", hokku_ab_ready() ? "ready" : "blocked");
 #else
     {
@@ -1985,6 +2023,9 @@ void hokku_status_print(void)
            (int)st->confirmed_slot - 1, (int)st->ota_pending - 1);
     printf("status: panel=%s fault=%d last_frame=%s\n",
            g_epd_ready ? "ready" : "not initialised", g_panel_fault, g_frame_last);
+#if HOKKU_BIGME_F13
+    OS_MutexUnlock(&g_ota_lock);
+#endif
 }
 #endif /* HOKKU_TRIAL */
 
@@ -1996,13 +2037,10 @@ void hokku_status_print(void)
  * The early rescue hatch (AGENTS.md, flashing rule 3; design and code after
  * tenRabbits' Bigme F7 Pro port, Dmitry Novikov) opens FIRST, before
  * pm_start, the flash and image init and the boot cfg write, so none of
- * those can take it with them; only a trial's ROM-on-reset guard runs before
- * it. It needs only UART0 (stdout_init, before main) and ROM/SRAM code; see
- * common/xr872/rescue.c. On the magic it reboots into the BROM. A production
- * image has no watchdog while it listens: the hatch is a bounded busy-poll.
- * Then the init results are checked, the boot cfg is armed (production) or
- * the trial's fallback verified (else ROM), and XIP is mapped for the slot
- * we run from.
+ * those can take it with them. Both trial and production arm ROM-on-reset
+ * and start the watchdog before listening. The hatch needs only UART0
+ * (stdout_init, before main) and ROM/SRAM code. On the magic it reboots
+ * into the BROM. Verify the boot path before mapping the running slot.
  */
 void platform_init_level0(void)
 {
@@ -2024,9 +2062,7 @@ void platform_init_level0(void)
                        HOKKU_RESCUE_WINDOW_WAKE_MS : HOKKU_RESCUE_WINDOW_TRIAL_MS);
 #endif
     pm_start();
-    init_ok = HAL_Flash_Init(0) == 0;
-    if (image_init(0, 0, 0) != 0)
-        init_ok = 0;
+    init_ok = HAL_Flash_Init(0) == 0 && image_init(0, 0, 0) == 0;
 #if HOKKU_TRIAL
     hokku_trial_arm(init_ok);
     xip_off = hokku_xip_offset(g_boot_seq);
@@ -2228,32 +2264,42 @@ static void hokku_wifi_connect_saved(void)
 }
 
 #if HOKKU_BIGME_F13
-int hokku_provision(const char *url)
+int hokku_console_ready(void) { return g_console_ready; }
+void hokku_cfg_unlock(void) { OS_MutexUnlock(&g_ota_lock); }
+
+/* Recheck on the command itself: a ready status does not reserve the UART
+ * or selector between the host's status and upgrade/provision commands. */
+AFTER_BOOT int hokku_cfg_lock(void)
 {
     if (!g_console_ready || OS_MutexLock(&g_ota_lock, 0) != OS_OK)
+        return 0;
+    if (f13_selected(g_rollback_armed ? 1 - g_boot_seq : g_boot_seq))
+        return 1;
+    hokku_cfg_unlock();
+    return 0;
+}
+
+AFTER_BOOT int hokku_provision(const char *url)
+{
+    if (!hokku_cfg_lock())
         return -1;
     int rc = f13_provision_receive(url);
     if (rc == 0) {
         g_net_up = 0;
         hokku_wifi_connect_saved();
     }
-    OS_MutexUnlock(&g_ota_lock);
+    hokku_cfg_unlock();
     return rc;
 }
-
-int hokku_console_ready(void) { return g_console_ready; }
-int hokku_cfg_lock(void) { return OS_MutexLock(&g_ota_lock, 0) == OS_OK; }
-void hokku_cfg_unlock(void) { OS_MutexUnlock(&g_ota_lock); }
 #endif
 
 static int init_failed(void)
 {
 #if HOKKU_BIGME_F13
-    if (g_rollback_armed)
-        HAL_WDG_Reboot();
-    hokku_rescue_enter_brom();
-#endif
+    f13_fail_boot();
+#else
     return -1;
+#endif
 }
 
 int main(void)
@@ -2302,25 +2348,22 @@ int main(void)
 #endif
     }
 #if HOKKU_CONFIRM_BY_TAG
-    /* An image not recorded as confirmed in this slot (a USB flash, a first
-     * boot with no state, an image an OTA just wrote) proves itself the same
-     * way: pending until a fetch reaches the server, the other slot selected
-     * meanwhile. Only possible when level0 could select the other slot. */
-    if (g_rollback_armed && !hokku_confirmed_here(st))
+    /* Both the bounded pre-XIP read and SDK load must confirm this build.
+     * If they disagree, never adopt a build with no fallback. */
+    if (!g_boot_confirmed || !hokku_confirmed_here(st) ||
+        st->ota_pending == (uint8_t)(g_boot_seq + 1)) {
+        if (!g_rollback_armed)
+            hokku_rescue_enter_brom();
         g_ota_pending = 1;
-#endif
-
-#if !HOKKU_BIGME_F13
-    hokku_rollback_boot_ok(g_ota_pending);
+    }
 #else
-    if (g_degraded && !hokku_confirmed_here(st))
-        hokku_rescue_enter_brom();
+    hokku_rollback_boot_ok(g_ota_pending);
 #endif
 
     /* Load persistent app config (server URL, screen name, static IP, ...) from
      * flash, or compile-time defaults on first boot. Must precede WiFi/refresh. */
 #if HOKKU_BIGME_F13
-    if (f13_provision_prepare() != 0) {
+    if (!f13_provision_ready()) {
         hlog("hokku: settings migration failed\n");
         return init_failed();
     }
@@ -2372,6 +2415,8 @@ int main(void)
                         REFRESH_THREAD_PRIO, REFRESH_THREAD_STACK) != OS_OK)
         return init_failed();
 #if HOKKU_BIGME_F13
+    if (!f13_selected(g_rollback_armed ? 1 - g_boot_seq : g_boot_seq))
+        hokku_rescue_enter_brom();
     if (g_degraded) {
         if (!hokku_rescue_brom_on_reset(false))
             hokku_rescue_enter_brom();
@@ -2379,8 +2424,6 @@ int main(void)
         hlog("hokku: no trusted peer; repair the inactive slot over USB\n");
     } else {
         hokku_rollback_boot_ok(g_ota_pending);
-        if (g_rollback_armed && !g_ota_pending)
-            return init_failed();
     }
     g_console_ready = 1;
 #endif

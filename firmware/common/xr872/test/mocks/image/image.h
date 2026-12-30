@@ -70,8 +70,10 @@ static int                 _mock_image_init_result;       /* 0 = success */
  * ROM reported good that the flash did not keep). */
 static image_cfg_t         _mock_image_cfg;
 static int                 _mock_image_set_cfg_lost;
+static int                 _mock_image_set_cfg_error_after_write;
+static int                 _mock_image_get_cfg_call_count;
 static int                 _mock_image_get_cfg_result;    /* 0 = success */
-static int                 _mock_image_get_cfg_fail_after_set; /* reads fail once written */
+static int                 _mock_image_get_cfg_fail_after_set; /* fail reads after Nth write */
 
 static inline int image_init(uint32_t flash, uint32_t addr, uint32_t max_size)
 { (void)flash; (void)addr; (void)max_size; return _mock_image_init_result; }
@@ -87,15 +89,17 @@ static inline int image_set_cfg(image_cfg_t *cfg)
     _mock_image_set_cfg_call_count++;
     if (_mock_image_set_cfg_result == 0 && !_mock_image_set_cfg_lost)
         _mock_image_cfg = *cfg;
-    return _mock_image_set_cfg_result;
+    return _mock_image_set_cfg_error_after_write ? -1 : _mock_image_set_cfg_result;
 }
 
 static inline const image_ota_param_t *image_get_ota_param(void) { return _mock_image_ota_param; }
 
 static inline int image_get_cfg(image_cfg_t *cfg)
 {
+    _mock_image_get_cfg_call_count++;
     if (_mock_image_get_cfg_result != 0 ||
-        (_mock_image_get_cfg_fail_after_set && _mock_image_set_cfg_call_count > 0))
+        (_mock_image_get_cfg_fail_after_set &&
+         _mock_image_set_cfg_call_count >= _mock_image_get_cfg_fail_after_set))
         return -1;
     *cfg = _mock_image_cfg;
     return 0;

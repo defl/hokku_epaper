@@ -12,9 +12,9 @@
  *     header and a cfg that reads VERIFIED for the running slot, and clears
  *     ROM-on-reset only on a verified readback, in both slot directions; a failed
  *     flash/image init writes nothing; an image not recorded as confirmed (a
- *     USB flash) stays pending with the other slot selected until a fetch
- *     reaches the server; a panel fault blocks confirming; never reaching the
- *     server rolls back;
+ *     USB flash) stays pending with the other slot selected until a qualifying
+ *     fetch (DISPLAY when preserving stock). Only a durable matching record
+ *     permits degraded boot. Ambiguous selectors never cause normal reset;
  *   - trial: ROM-on-reset and the watchdog are armed before the hatch; it runs
  *     only from slot 1 started by a VERIFIED cfg, writes VERIFIED slot 0 once,
  *     disarms ROM-on-reset only after reading that back, and every failure
@@ -33,6 +33,7 @@
  */
 
 #include <setjmp.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,15 +67,17 @@
 #include "mocks/common/framework/sysinfo.h"
 #include "mocks/pm/pm.h"
 #include "provision.h"
+#include "fallback.h"
 static int _provision_error;
-int f13_provision_prepare(void) { return _provision_error; }
+int f13_provision_ready(void) { return !_provision_error; }
 int f13_provision_receive(const char *url) { return _provision_error || !*url ? -1 : 0; }
 int f13_url_valid(const char *url) { return strncmp(url, "http://", 7) == 0; }
-static int uploaded_log;
+static int uploaded_log, request_count;
 static UINT32 HTTPClientSendRequest(HTTP_SESSION_HANDLE h, CHAR *url, VOID *body,
                                     UINT32 len, BOOL total, UINT32 timeout, UINT32 port)
 {
     (void)h; (void)url; (void)port;
+    ++request_count;
     uploaded_log = total && body && len && timeout;
     return _mock_httpc_request_result;
 }
@@ -96,11 +99,23 @@ static int ota_push_data(uint8_t *data, uint32_t n)
 }
 /* The complete AWIH chain and FDCM reader have their own flash fixtures
  * in test_fallback. Here exercise the application's handling of verdicts. */
-static int peer_denied, peer_clone;
-int f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int factory)
-{ (void)iop; (void)factory; return image_check_sections(seq) == IMAGE_VALID; }
-int f13_factory_slot(const image_ota_param_t *iop) { (void)iop; return 0; }
-int f13_peer_trusted(image_seq_t peer) { (void)peer; return !peer_denied; }
+static int factory_slot, peer_clone, early_read_failed;
+f13_slot_kind_t f13_valid_slot(const image_ota_param_t *iop, image_seq_t seq, int factory)
+{
+    (void)iop;
+    if (image_check_sections(seq) != IMAGE_VALID)
+        return F13_SLOT_INVALID;
+    if (seq == 0 && factory_slot)
+        return factory ? F13_SLOT_FACTORY : F13_SLOT_INVALID;
+    return F13_SLOT_PRODUCTION;
+}
+int f13_read_confirmation(hokku_state_t *rec)
+{
+    if (early_read_failed || _mock_fdcm_read_size != sizeof(*rec))
+        return 0;
+    memcpy(rec, _mock_fdcm_read_buf, sizeof(*rec));
+    return rec->confirmed_slot && rec->confirmed_slot != rec->ota_pending;
+}
 int f13_same_application(const image_ota_param_t *iop) { (void)iop; return peer_clone; }
 static int mock_verify(ota_verify_t v, uint32_t *value)
 {
@@ -110,6 +125,41 @@ static int mock_verify(ota_verify_t v, uint32_t *value)
     return rc;
 }
 #define ota_verify_image mock_verify
+#endif
+
+static jmp_buf g_rom;
+#if !HOKKU_TRIAL
+enum { RETURNED, ENTERED_ROM, REBOOTED };
+static void rollback_reboot(void)
+{
+    HAL_WDG_Reboot();
+    longjmp(g_rom, REBOOTED);
+}
+
+static int lock_held;
+static OS_Status app_lock(OS_Mutex_t *mutex, OS_Time_t timeout)
+{
+    if (lock_held)
+        return OS_E_TIMEOUT;
+    lock_held = 1;
+    return OS_MutexLock(mutex, timeout);
+}
+static OS_Status app_unlock(OS_Mutex_t *mutex)
+{
+    lock_held = 0;
+    return OS_MutexUnlock(mutex);
+}
+
+static char status_text[1024];
+static int app_printf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    size_t pos = strlen(status_text);
+    int n = vsnprintf(status_text + pos, sizeof(status_text) - pos, fmt, ap);
+    va_end(ap);
+    return n;
+}
 #endif
 
 /* The XIP bias register is a variable here. */
@@ -140,6 +190,10 @@ static volatile uint32_t g_bias_reg;
 #include "../../../common/xr872/pm.c"
 #include "../../../common/xr872/state.c"
 #include "../../../common/xr872/image_target.c"
+#define HAL_WDG_Reboot rollback_reboot
+#define OS_MutexLock app_lock
+#define OS_MutexUnlock app_unlock
+#define printf app_printf
 #elif HOKKU_TRIAL_PANEL
 #include "../../../common/all/frame_proto.c"
 #include "../../panel_trial.c"
@@ -148,6 +202,12 @@ static volatile uint32_t g_bias_reg;
 
 #undef main
 #undef static
+#if !HOKKU_TRIAL
+#undef printf
+#undef OS_MutexUnlock
+#undef OS_MutexLock
+#undef HAL_WDG_Reboot
+#endif
 
 /* ── Stubs: early boot (both builds) ──────────────────────────────────── */
 /* Order and state at the moment the hatch opens / XIP is mapped. */
@@ -184,7 +244,6 @@ int HAL_Xip_Init(uint32_t flash, uint32_t xaddr)
 static char _uart[1024];
 static int  _rom_set_ok, _rom_clear_ok, _rom_cleared_after_writes = -1;
 static int  _entered_rom, _rom_flag_at_entry = -1;
-static jmp_buf g_rom;
 void hokku_rescue_print(const char *s)
 {
     strncat(_uart, s, sizeof(_uart) - strlen(_uart) - 1);
@@ -274,6 +333,8 @@ static void reset_boot(void)
     _mock_image_set_cfg_result = 0;
     _mock_image_set_cfg_call_count = 0;
     _mock_image_set_cfg_lost = 0;
+    _mock_image_set_cfg_error_after_write = 0;
+    _mock_image_get_cfg_call_count = 0;
     _mock_image_get_cfg_result = 0;
     _mock_image_get_cfg_fail_after_set = 0;
     memset(&_mock_image_set_cfg_last, 0xEE, sizeof(_mock_image_set_cfg_last));
@@ -348,16 +409,20 @@ static void reset_all(void)
     _mock_httpc_byte = 0x15;
     _mock_httpc_awih = 0;
     _mock_httpc_end = HTTP_CLIENT_EOS;
-    _provision_error = g_console_ready = uploaded_log = 0;
+    _provision_error = g_console_ready = uploaded_log = request_count = 0;
+    lock_held = 0;
+    status_text[0] = 0;
     memset(&_mock_sysinfo_state, 0, sizeof(_mock_sysinfo_state));
 
     _mock_fdcm_open_fail = 0;
     _mock_fdcm_read_size = 0;
     _mock_fdcm_write_call_count = 0;
+    _mock_fdcm_write_fail = _mock_fdcm_readback_fail = 0;
 
     _mock_uart_avail = 0;
     _mock_uart_fill = 0x15;
-    peer_denied = peer_clone = g_degraded = 0;
+    factory_slot = early_read_failed = g_factory_fallback = g_boot_confirmed = g_degraded = 0;
+    peer_clone = 1; /* default fixture: an exact pair, even with no journal */
     _mock_uart_delivered = 0;
     _mock_uart_polls = 0;
     _mock_console_disable_called = 0;
@@ -475,16 +540,16 @@ static void test_level0_hatch_first(void)
 
     reset_all();
     _mock_image_check_sections_result = IMAGE_INVALID;   /* no fallback image */
-    platform_init_level0();
-    CHECK(_hatch_calls == 1 && _mock_image_set_cfg_call_count == 0,
+    CHECK(run_level0() && _hatch_calls == 1 && _mock_image_set_cfg_call_count == 0,
           "level0: the hatch runs even when there is nothing to roll back to");
 }
 
 /* level0 under one condition: 1 if it left the boot cfg unwritten and unarmed. */
 static int level0_leaves_cfg(void)
 {
+    int starts = _mock_wdg_start_called;
     return run_level0() && _entered_rom && !g_rollback_armed &&
-           _mock_image_set_cfg_call_count == 0 && _mock_wdg_start_called == 1 && !_xip_calls;
+           !_mock_image_set_cfg_call_count && _mock_wdg_start_called == starts + 1 && !_xip_calls;
 }
 
 static void test_level0_leaves_selector(void)
@@ -516,10 +581,15 @@ static void test_level0_leaves_selector(void)
     CHECK(level0_leaves_cfg(), "level0: an XZ slot configured -> cfg untouched");
 
     reset_all();
+    started_from(1);
     _mock_image_check_sections_result = IMAGE_INVALID;
-    CHECK(!run_level0() && !_mock_image_set_cfg_call_count && !g_rollback_armed &&
-          strstr(g_arm_result, "no valid image") && _xip_calls == 1,
-          "level0: an interrupted OTA leaves the known current slot bootable");
+    CHECK(level0_leaves_cfg() && _rom_flag_at_entry,
+          "level0: fresh production with invalid stock cannot map XIP");
+
+    reset_all();
+    started_from(1);
+    peer_clone = 0;
+    CHECK(level0_leaves_cfg(), "level0: untrusted non-clone is not a fallback");
 
     reset_all();
     _mock_image_get_cfg_result = -1;               /* image_init fell back to seq 0 */
@@ -567,6 +637,43 @@ static void test_level0_unverified_write_not_armed(void)
 
 /* ═══ confirmation policy ════════════════════════════════════════════════ */
 
+/* Both exits are non-returning on hardware; distinguish a normal reboot
+ * through the selector from entering the ROM download mode. */
+static int run_main(void)
+{
+    switch (setjmp(g_rom)) {
+    case 0: hokku_main_unused(); return RETURNED;
+    case REBOOTED: return REBOOTED;
+    default: return ENTERED_ROM;
+    }
+}
+
+static int run_fetch(void)
+{
+    switch (setjmp(g_rom)) {
+    case 0: hokku_first_fetch(); return RETURNED;
+    case REBOOTED: return REBOOTED;
+    default: return ENTERED_ROM;
+    }
+}
+
+static void stock_start(void)
+{
+    reset_all();
+    started_from(1);
+    factory_slot = 1;
+    peer_clone = 0;
+    platform_init_level0();
+}
+
+static void stock_pending(void)
+{
+    stock_start();
+    hokku_main_unused();
+    mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
+}
+
+
 static void test_usb_flash_is_pending_until_server(void)
 {
     reset_all();
@@ -609,8 +716,8 @@ static void test_panel_fault_blocks_confirm(void)
     boot(0);
     _epd_refresh_result = 0;
     mock_server_reply(200, "X-Sleep-Seconds: 3600", EPD_IMAGE_BYTES);
-    hokku_first_fetch();
-    CHECK(g_ota_pending && g_rollback_armed && _mock_image_set_cfg_last.seq == 1 &&
+    CHECK(run_fetch() == REBOOTED && g_ota_pending && g_rollback_armed &&
+          _mock_image_set_cfg_last.seq == 1 && _epd_refresh_calls == 1 &&
           hokku_state_get()->confirmed_slot == 0 && _mock_wdg_reboot_called == 1,
           "confirm: display failed -> restart on the fallback even with USB power");
 }
@@ -620,21 +727,153 @@ static void test_never_reaching_server_rolls_back(void)
     reset_all();
     boot(1);
     g_net_up = 1;                                  /* server unreachable */
-    hokku_first_fetch();
-    CHECK(_mock_wdg_reboot_called == 1 && _mock_image_set_cfg_last.seq == 0 &&
-          _epd_sleep_calls >= 1,
+    CHECK(run_fetch() == REBOOTED && _mock_wdg_reboot_called == 1 &&
+          _mock_image_set_cfg_last.seq == 0 && !_epd_text_calls && _epd_sleep_calls >= 1,
           "confirm: never reaching the server reboots into the other slot, panel parked");
 }
 
 static void test_no_fallback(void)
 {
     reset_all();
+    started_from(1);
     _mock_image_check_sections_result = IMAGE_INVALID;
+    hokku_state_t *st = hokku_state_get();
+    uint16_t tag = hokku_build_tag();
+    st->confirmed_slot = 1;
+    st->confirmed_tag[0] = tag & 255;
+    st->confirmed_tag[1] = tag >> 8;
+    CHECK(!hokku_state_save() && level0_leaves_cfg(), "other slot's confirmation cannot admit XIP");
+    st->confirmed_slot = 2;
+    st->confirmed_tag[1] ^= 1;
+    CHECK(!hokku_state_save() && level0_leaves_cfg(), "same slot, different build cannot admit XIP");
+    st->confirmed_tag[1] ^= 1;
+    CHECK(!hokku_state_save() && level0_leaves_cfg(),
+          "missing stock without an interrupted OTA must enter ROM even on a confirmed build");
+    st->ota_pending = 1;
+    early_read_failed = 1;
+    CHECK(!hokku_state_save() && level0_leaves_cfg(), "failed early state read cannot admit XIP");
+    early_read_failed = 0;
+    CHECK(!run_level0() && _xip_calls == 1 && !_mock_image_set_cfg_call_count &&
+          _rom_on_reset && g_degraded, "only recorded running build can survive an interrupted OTA");
+    _mock_fdcm_read_size = 0;
+    CHECK(run_main() == ENTERED_ROM && !g_console_ready,
+          "SDK state no longer confirms degraded image: no self-adoption");
+}
+
+static void test_factory_confirmation(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        stock_pending();
+        mock_server_reply(i ? 503 : 404, "X-Sleep-Seconds: 600", 0);
+        CHECK(run_fetch() == REBOOTED && request_count == HOKKU_OTA_CONFIRM_ATTEMPTS &&
+              !g_state.confirmed_slot && g_ota_pending &&
+              !_mock_image_cfg.seq && !_epd_text_calls && !_epd_refresh_calls,
+              "stock fallback: scheduled KEEP exhausts bounded attempts without driving glass");
+    }
+
+    stock_pending();
+    mock_server_reply(500, NULL, 0);
+    CHECK(run_fetch() == REBOOTED && !_epd_text_calls && !g_state.confirmed_slot,
+          "pending HTTP failure cannot drive an unchecked error-text refresh");
+
+    stock_pending();
+    CHECK(run_fetch() == RETURNED && _epd_refresh_calls == 1 && !g_ota_pending &&
+          g_state.confirmed_slot == 2 && _mock_image_cfg.seq == 1 && !hokku_ab_ready(),
+          "stock fallback: DISPLAY confirms slot 1 but does not permit OTA");
+    mock_server_reply(503, "X-Sleep-Seconds: 600", 0);
+    CHECK(hokku_first_fetch() == HOKKU_FETCH_KEEP && _epd_refresh_calls == 1,
+          "confirmed stock-preserving service still honors scheduled KEEP");
+
+    reset_all();
+    boot(1);
+    mock_server_reply(404, "X-Sleep-Seconds: 600", 0);
+    CHECK(hokku_first_fetch() == HOKKU_FETCH_KEEP && !g_ota_pending && _mock_image_cfg.seq == 1,
+          "paired production still accepts scheduled KEEP");
+}
+
+static void test_failure_exits(void)
+{
+    stock_start();
+    _provision_error = 1;
+    CHECK(run_main() == REBOOTED && !_mock_image_cfg.seq && !g_console_ready,
+          "failed startup with verified stock -> reboot stock");
+    stock_start();
+    _provision_error = 1;
+    _mock_image_cfg.seq = 1;
+    CHECK(run_main() == ENTERED_ROM && !_mock_wdg_reboot_called && !g_console_ready,
+          "failed startup with changed selector -> ROM");
+    /* Exercise the same ambiguity at a previously confirmed build's
+     * boot milestone, before either console or refresh task is admitted. */
+    stock_pending();
+    CHECK(run_fetch() == RETURNED, "seed a confirmed production boot");
+    started_from(1);
+    g_console_ready = 0;
     platform_init_level0();
-    if (!setjmp(g_rom))
-        hokku_main_unused();
-    CHECK(_entered_rom && !_mock_image_set_cfg_call_count && !g_console_ready,
-          "no trusted image and no prior confirmation: recover, never self-adopt");
+    _mock_image_set_cfg_error_after_write = 1;
+    CHECK(run_main() == ENTERED_ROM && _mock_image_cfg.seq == 1 &&
+          !_mock_wdg_reboot_called && !g_console_ready,
+          "milestone commit programmed but reported failure: no normal operation or reset");
+    stock_pending();
+    _mock_image_cfg.state = IMAGE_STATE_UNVERIFIED;
+    CHECK(run_fetch() == ENTERED_ROM && !_epd_begin_calls && !_mock_wdg_reboot_called,
+          "first fetch cannot use an unverified fallback");
+    stock_pending();
+    _mock_image_set_cfg_result = -1;
+    CHECK(run_fetch() == REBOOTED && !_mock_image_cfg.seq && g_ota_pending &&
+          !_mock_fdcm_write_call_count, "failed commit, stock still verified -> verified rollback");
+    stock_pending();
+    _mock_image_set_cfg_error_after_write = 1;
+    CHECK(run_fetch() == ENTERED_ROM && _mock_image_cfg.seq == 1 && !_mock_wdg_reboot_called &&
+          g_ota_pending && !_mock_fdcm_write_call_count,
+          "commit returned failure after programming slot 1 -> ROM, never ordinary reboot");
+    stock_pending();
+    _mock_image_get_cfg_fail_after_set = 2;
+    CHECK(run_fetch() == ENTERED_ROM && !_mock_wdg_reboot_called && g_ota_pending &&
+          !_mock_fdcm_write_call_count, "unreadable commit readback -> ROM");
+    for (unsigned i = 0; i < 2; ++i) {
+        stock_pending();
+        _mock_fdcm_write_fail = !i;
+        _mock_fdcm_readback_fail = i;
+        CHECK(run_fetch() == ENTERED_ROM && !_mock_wdg_reboot_called && g_ota_pending &&
+              !g_state.confirmed_slot && _mock_fdcm_write_call_count == 1,
+              "failed state write or readback never continues as confirmed");
+        char logs[1024];
+        uint32_t n = logbuf_snapshot(&g_log, logs, sizeof(logs) - 1);
+        logs[n] = 0;
+        CHECK(!strstr(logs, "confirmed"), "no premature confirmation in boot log");
+    }
+}
+
+static void test_pending_console(void)
+{
+    stock_start();
+    int reads = _mock_image_get_cfg_call_count;
+    hokku_status_print();
+    CHECK(reads == _mock_image_get_cfg_call_count && strstr(status_text, "upgrade=busy") &&
+          !strstr(status_text, "confirm=confirmed"), "no flash inspection or ready status during init");
+    hokku_main_unused();
+    status_text[0] = 0;
+    hokku_status_print();
+    const char *ready = strstr(status_text, "status: upgrade=ready\n");
+    const char *slot = strstr(status_text, "status: slot=1 rollback_armed=1 confirm=pending");
+    CHECK(ready && slot && ready < slot && strstr(status_text, "status: provision=ready\n") &&
+          strstr(status_text, "status: ota=blocked\n") && !lock_held,
+          "pending idle status admits setup and join but never OTA");
+    CHECK(hokku_cfg_lock(), "upgrade may acquire the idle pending console");
+    reads = _mock_image_get_cfg_call_count;
+    status_text[0] = 0;
+    hokku_status_print();
+    CHECK(lock_held && strstr(status_text, "upgrade=busy") && strstr(status_text, "provision=busy") &&
+          !hokku_cfg_lock() && hokku_provision("http://local/") != 0 &&
+          reads == _mock_image_get_cfg_call_count, "busy console refuses flash access and transfer");
+    hokku_cfg_unlock();
+    CHECK(hokku_provision("http://local/") == 0 && !lock_held, "idle pending join remains usable");
+    _mock_image_cfg.seq = 1;
+    status_text[0] = 0;
+    hokku_status_print();
+    CHECK(!strstr(status_text, "=ready") && !hokku_cfg_lock() &&
+          hokku_provision("http://local/") != 0 && !lock_held,
+          "changed fallback blocks readiness, upgrade and provisioning");
 }
 
 /* ═══ OTA image selection ════════════════════════════════════════════════ */
@@ -679,7 +918,7 @@ static void test_ota_preconditions(void)
     hokku_do_ota("2.0");
     CHECK(_mock_ota_get_image_called && !_mock_ota_verify_image_called && !hokku_ab_ready(),
           "short read quarantines the inactive slot before selection");
-    peer_denied = 1;
+    peer_clone = g_degraded = 0;
     platform_init_level0();
     hokku_main_unused();
     CHECK(g_degraded && !g_rollback_armed && !_mock_image_set_cfg_call_count &&
@@ -1092,6 +1331,9 @@ int main(void)
     test_panel_fault_blocks_confirm();
     test_never_reaching_server_rolls_back();
     test_no_fallback();
+    test_factory_confirmation();
+    test_failure_exits();
+    test_pending_console();
     test_ota_selection();
     test_ota_preconditions();
     test_dashboard();

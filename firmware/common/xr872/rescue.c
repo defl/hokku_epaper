@@ -3,8 +3,8 @@
 // common/all/rescue_hatch.c (host-tested); this file is only the UART polling
 // and the reboot into the BROM.
 //
-// Where it runs: common/xr872/hokku_app.c calls it first thing in
-// platform_init_level0 (a trial image arms ROM-on-reset just before it), before
+// Where it runs: common/xr872/hokku_app.c calls it in platform_init_level0
+// after the F13 ROM-on-reset guard and 16 s watchdog start, before
 // the flash and image init, the A/B try-boot arm and HAL_Xip_Init, so it works
 // even when everything after it (flash init, the boot cfg write, XIP, the SDK
 // init, the console, the app) is broken. At that point:
@@ -20,9 +20,8 @@
 //     placed in XIP), so its body is repeated with the ROM primitive underneath.
 //   - the waiting loop busy-polls and never blocks, so the scheduler never
 //     switches to the idle task (whose hooks could live in XIP).
-// A production image has no watchdog running yet while the hatch listens (the
-// rollback watchdog starts after it); a trial image's 16 s guard watchdog is
-// already running, and its window (5 s) leaves the rest of boot ample time.
+// The window counts against that watchdog, including on production boots.
+// Whether an actual timeout retains SYS_UPDATE is not established by the SDK.
 #include "rescue.h"
 
 #include "driver/chip/hal_gpio.h"
@@ -72,7 +71,7 @@ bool hokku_rescue_brom_on_reset(bool on)
     return (HAL_PRCM_GetCPUABootFlag() & PRCM_CPUA_BOOT_FLAG_MASK) == (uint32_t)want;
 }
 
-// cppcheck-suppress staticFunction ; called from hokku_app.c's trial build (HOKKU_TRIAL=1)
+// cppcheck-suppress staticFunction ; also called from F13 level0 and production failure paths
 void hokku_rescue_enter_brom(void)
 {
     UART_T *uart = HAL_UART_GetInstance(UART0_ID);

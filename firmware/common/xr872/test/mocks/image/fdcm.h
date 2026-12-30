@@ -12,6 +12,7 @@ static uint8_t  _mock_fdcm_write_buf[512];
 static uint32_t _mock_fdcm_write_size;  /* bytes actually written, recorded */
 static int      _mock_fdcm_write_call_count;
 static int      _mock_fdcm_write_fail;
+static int      _mock_fdcm_readback_fail;
 
 static inline fdcm_handle_t *fdcm_open(uint32_t flash, uint32_t addr, uint32_t size)
 {
@@ -24,6 +25,8 @@ static inline fdcm_handle_t *fdcm_open(uint32_t flash, uint32_t addr, uint32_t s
 static inline uint32_t fdcm_read(fdcm_handle_t *hdl, void *data, uint16_t data_size)
 {
     (void)hdl;
+    if (_mock_fdcm_readback_fail && _mock_fdcm_write_call_count)
+        return 0;
     uint32_t n = _mock_fdcm_read_size < data_size ? _mock_fdcm_read_size : data_size;
     memcpy(data, _mock_fdcm_read_buf, n);
     return _mock_fdcm_read_size; /* real fdcm_read returns bytes actually read */
