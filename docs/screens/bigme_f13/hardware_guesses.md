@@ -55,5 +55,5 @@ Simulated GPIO tests establish the driver sequence, not safe voltages.
 3. The production profile requested a different image on a battery timer
    wake. Verify consecutive changes on the glass, KEEP vs DISPLAY after
    confirmation, outage recovery, long-term drift and actual sleep current.
-   OTA is blocked while factory slot 0 is present. Enrolling a second
-   Hokku slot would replace stock and requires independent recovery first.
+   The first wireless update replaces factory slot 0. Do not approve it
+   without independent recovery and verified off-device backups.

@@ -197,16 +197,46 @@ the F7 percentage curve is not calibrated for this cell.
   `tools/send_frame.py --model bigme_f13` answers `FRAME CRC32 REQUIRED`
   with `frame <crc32>`. Invalid ink, short uploads and bad CRCs never refresh.
 
-**Converting to A/B removes the onboard factory copy.** Before this step
-prove independent recovery on the actual unit, keep two matching full stock
-reads and an off-device copy, and verify the exact production image on USB
-and battery. Use `pair-slots` only after the boot and recovery tests, not
-as an installation shortcut. It compares the selected slot 1 to the pinned
-image, checks the confirmation record, then replaces the factory application
-with the same image, header last. The loader and selector are not written.
-Only after both slots contain production images can the firmware accept a
-manual or server update. The first poll of an update reports a trial. Wait
-for a second, confirmed check-in before considering it installed.
+### First wireless update
+
+**The first OTA erases the only factory application on the frame.** As on
+the [F7](../bigme_f7/ota.md#consequence-for-the-ab-slots), the running
+Hokku application becomes the rollback image, not the factory firmware.
+You can keep stock indefinitely by never approving this step. Before
+proceeding, prove independent recovery on the actual unit, keep both
+verified stock dumps and an off-device copy, and test USB, display,
+battery wake and rescue with the exact running image. A network failure
+during the first download can already have removed stock.
+
+1. A confirmed production build from 1.2.8 onward can report `ota:1`
+   with `ota_oem:1`. If a stock-backed 1.2.7 still reports `ota:0`,
+   a USB update is needed first. See `refresh-production` below. No
+   console command or server flag can upgrade a guarded image wirelessly.
+2. Use a charged frame on stable power and a trusted, isolated network.
+   Keep an eligible photo ready. Verify the exact **production** F13 image
+   and keep the library file and selection fixed until confirmation.
+   In **Config → Firmware**, acknowledge the backup and loss of the
+   factory app, then enable the update on the next refresh. An older server
+   or a plain `ota` command cannot authorise the first replacement.
+3. The frame requires both the version and `X-Replace-Factory: 1` on
+   that poll, a matching download version, a valid slot 0 factory image
+   and a confirmed slot 1. It checks the supply reading (3800–4500 mV)
+   before the first replacement. These checks do not authenticate HTTP.
+   The first OTA writes slot 0; subsequent updates alternate. `pair-slots`
+   is an optional local clone, **not** a prerequisite for wireless updates.
+4. Each F13 request signals once. A pending boot selects the previous
+   application before XIP. A qualifying fetch confirms the candidate;
+   wait for the **following** confirmed check-in. On USB, `poll` asks an
+   idle, confirmed frame to fetch now without changing the schedule.
+   Verify `status` shows the intended running slot, VERIFIED selector and
+   matching `confirmed_record`, with `ota_pending_record=-1`. Do not
+   rely on the version alone, particularly for a same-version reflash.
+   From 1.2.9 `ota_slot` reports the running slot, not the rollback selector.
+
+For scripts, POST to `/hokku/api/screens/<name>/update` with `enabled: true`.
+First replacement also requires `replace_factory: true`, `mac` and `target`
+matching the registered station and selected version. Cancel future signals
+with `enabled: false`; cancellation cannot stop an update already in progress.
 
 A failed write or rollback can quarantine the peer. `status` then reports
 degraded operation: OTA is disabled, even if that peer still has a valid
@@ -261,6 +291,14 @@ not move it to the server or post it in an issue.
 
 ### Returning from A/B to factory firmware
 
+After a wireless conversion, the controller's original USB journal still
+describes an unpaired frame. Before repair or reconstruction, run `adopt-ota`
+with the exact **currently selected, confirmed** artifact, not necessarily
+the initial slot 1 image. Use `--entry hokku --fast` on an idle frame.
+Dry-run first. With `--write`, adoption changes only the private host
+journal and retires the guarded-return snapshots. A quarantined opposite
+slot is not a fallback: repair it from the confirmed source first.
+
 Use the exact current **slot 1** artifact. With two known good images,
 `select-one` can reselect a verified slot 1 before `restore-factory`.
 The latter validates the original backup and rewrites only the inactive
@@ -299,6 +337,8 @@ original pair; don't reuse them with another frame.
 | `status` | Compare identifiers, read the live selector, slot 1 header and private store. Does not establish the integrity of the whole running image. |
 | `link-check` | Compare two complete reads at high baud. Requires `--fast` and fresh stock entry. Records only local evidence; repeat in a second session. |
 | `promote` / `demote` | Replace the inactive guarded image or return to the captured installation. See [USB qualification and guarded return](#usb-qualification-and-guarded-return). |
+| `refresh-production` | With verified factory 0 selected after `rescue-selector`, replace the known confirmed production image in inactive slot 1. Requires the same fast-link and recovery checks as `promote`. Preserve settings, then separately `activate --production-from-stock` from a fresh factory boot. |
+| `adopt-ota` | Reconcile wireless A/B against the backup, live confirmation, selected production image and peer. Host journal only; see [factory return](#returning-from-ab-to-factory-firmware). |
 | `stage` | Slot 1 only. Journal the sectors before programming, read each back, leave the SRAM header block until last. A time-budget stop is **not** a completed stage. Check status in a new session before resuming the identical image. |
 | `activate` | Separate decision and session. Recheck all of stock slot 0, the loader, the candidate and the selector. Only then replace the 4 KiB selector at `0x180000`. Production requires an additional gate; do not enable it for initial bring-up. |
 | `rescue-selector` | With an intact matching factory loader and slot 0, restore only the selector from the backup if it is blank, torn or points to slot 1. No effect if already pointing to stock. |
